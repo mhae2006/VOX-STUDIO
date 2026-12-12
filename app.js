@@ -28,13 +28,12 @@ const scheduled = [];
 const seconds = (frame) => (frame / source.sampleRate).toFixed(3);
 let left = 0,
   span = 1,
-  overview,
-  gesture = null;
-const pointers = new Map();
+  overview;
 const minSpan = () =>
   Math.min(source.length, Math.round(source.sampleRate * 0.05));
 const percent = (frame) => (100 * (frame - left)) / span + '%';
 function setView(size, anchor, fraction = 0.5) {
+  if (drag) return;
   span = Math.min(source.length, Math.max(minSpan(), Math.round(size)));
   left = Math.max(
     0,
@@ -101,8 +100,6 @@ function setupWave() {
   drag = null;
   $('selection').hidden = false;
   from.max = to.max = Math.ceil(source.duration * 1000) / 1000;
-  pointers.clear();
-  gesture = null;
   // Cache coarse peaks once. At high zoom read the actual source samples.
   overview = new Float32Array(Math.ceil(source.length / 256));
   for (let c = 0; c < Math.min(2, source.numberOfChannels); c++) {
@@ -181,49 +178,26 @@ function fraction(x) {
   return Math.min(1, Math.max(0, (x - rect.left) / rect.width));
 }
 const frameAt = (e) => left + Math.round(span * fraction(e.clientX));
-function pair() {
-  const [a, b] = pointers.values();
-  return {
-    distance: Math.max(1, Math.abs(b - a)),
-    center: fraction((a + b) / 2),
-  };
+// Keep the viewport fixed during selection. A second finger cancels the
+// preview without changing the committed loop or playback position.
+function cancelSelection() {
+  if (!drag) return;
+  drag = null;
+  showRange();
 }
 wave.onpointerdown = (e) => {
-  if (e.button !== 0 || pointers.size >= 2 || !source) return;
+  if (e.button !== 0 || !source) return;
+  if (!e.isPrimary || drag) return cancelSelection();
   wave.setPointerCapture(e.pointerId);
-  pointers.set(e.pointerId, e.clientX);
-  if (pointers.size === 2) {
-    drag = null;
-    showRange();
-    const { distance, center } = pair();
-    gesture = { anchor: left + span * center, size: span, distance };
-    return;
-  }
   drag = { id: e.pointerId, anchor: frameAt(e), x: e.clientX };
 };
 wave.onpointermove = (e) => {
-  if (!pointers.has(e.pointerId)) return;
-  pointers.set(e.pointerId, e.clientX);
-  if (gesture && pointers.size === 2) {
-    const { distance, center } = pair();
-    setView(
-      (gesture.size * gesture.distance) / distance,
-      gesture.anchor,
-      center,
-    );
-    return;
-  }
   if (drag?.id !== e.pointerId) return;
   const a = drag.anchor,
     b = frameAt(e);
   showRange(Math.min(a, b), Math.max(a, b), true);
 };
-function release(e) {
-  pointers.delete(e.pointerId);
-  if (!pointers.size) gesture = null;
-}
 wave.onpointerup = (e) => {
-  release(e);
   if (drag?.id !== e.pointerId) return;
   const { anchor: a, x } = drag,
     b = frameAt(e);
@@ -233,11 +207,7 @@ wave.onpointerup = (e) => {
   else select(Math.min(a, b), Math.max(a, b), true, Math.min(a, b));
 };
 wave.onpointercancel = wave.onlostpointercapture = (e) => {
-  release(e);
-  if (drag?.id === e.pointerId) {
-    drag = null;
-    showRange();
-  }
+  if (drag?.id === e.pointerId) cancelSelection();
 };
 
 let clockTimer;
@@ -454,8 +424,6 @@ $('audio').onchange = async (e) => {
   $('selection').hidden = true;
   loop = false;
   drag = null;
-  pointers.clear();
-  gesture = null;
   overview = null;
   source = null;
   invalidate();
