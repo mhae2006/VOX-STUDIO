@@ -1,1 +1,0 @@
-import assert from 'node:assert/strict';import {splitTrack} from './split.mjs';let t={name:'A',b:{duration:10},offset:2,trimStart:1,trimEnd:9,fx:[{values:{a:1}}]};let [a,b]=splitTrack(t,4);assert.equal(a.trimEnd,4);assert.equal(b.trimStart,4);assert.equal(b.offset,5);b.fx[0].values.a=2;assert.equal(a.fx[0].values.a,1);assert.throws(()=>splitTrack(t,9));console.log('split PASS');

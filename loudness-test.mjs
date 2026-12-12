@@ -1,2 +1,0 @@
-import assert from 'node:assert/strict';import {Loudness} from './loudness.mjs';
-let m=new Loudness(48000),a=Float32Array.from({length:48000},(_,i)=>.1*Math.sin(2*Math.PI*1000*i/48000));for(let i=0;i<4;i++)m.push(a,a);let r=m.read();console.log(r);assert.ok(Math.abs(r.integrated+20)<.2);assert.ok(Math.abs(r.short+20)<.2);assert.ok(Math.abs(r.truePeak+20)<.2);let z=new Loudness(48000);z.push(new Float32Array(48000),new Float32Array(48000));assert.equal(z.read().integrated,-Infinity);console.log('loudness tests PASS');

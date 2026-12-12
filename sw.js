@@ -1,4 +1,4 @@
-const key = 'vox-r1-bus1';
+const key = 'vox-r2-simple';
 self.addEventListener('install', (e) =>
   e.waitUntil(
     caches
@@ -12,15 +12,6 @@ self.addEventListener('install', (e) =>
           './render.mjs',
           './worker.js',
           './manifest.json',
-          './edit.mjs',
-          './meter.mjs',
-          './loudness.mjs',
-          './live.mjs',
-          './live-worklet.js',
-          './capture-worklet.js',
-          './split.mjs',
-          './history.mjs',
-          './library.mjs',
         ]),
       ),
   ),
