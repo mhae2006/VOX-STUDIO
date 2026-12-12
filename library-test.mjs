@@ -1,0 +1,2 @@
+import assert from 'node:assert/strict';import {instantiate,restoreChain,searchLibrary} from './library.mjs';
+let src='slider1:2<0,4,1>Gain\n@sample\nspl0*=slider1; spl1*=slider1;';let f=instantiate('gain',src);f.values.slider1=3;let [g]=restoreChain([f],48000);assert.equal(g.values.slider1,3);g.values.slider1=1;assert.equal(f.values.slider1,3);assert.throws(()=>instantiate('bad','@init\nx=1;'));assert.equal(searchLibrary([{name:'Gain',favorite:true},{name:'gain2'}],'GAIN',true).length,1);console.log('PASS library smoke, preset isolation, search, invalid source');

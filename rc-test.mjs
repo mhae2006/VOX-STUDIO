@@ -1,0 +1,2 @@
+import assert from 'node:assert/strict';import {compile} from './engine.mjs';
+let e=compile('slider1:1<0,2,1>Gain\n@init\ni=0; while(i<4 ? (i+=1;1):0);\n@sample\nspl0*=i*slider1; spl1=spl0;');assert.deepEqual(e.sample(.1,0),[.4,.4]);e.set('slider1',9);assert.deepEqual(e.sample(.1,0),[.8,.8]);assert.throws(()=>e.set('unknown',1));assert.throws(()=>compile('@init\nmemset(0,0,8388608);\n@sample\nspl0=0;'),/limit/);console.log('PASS while, slider bounds, memory operation limit');

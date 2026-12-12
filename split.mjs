@@ -1,0 +1,1 @@
+export function splitTrack(t,at){const start=t.trimStart||0,end=t.trimEnd??t.b.duration;if(!(at>start&&at<end))throw Error('편집 구간 내부를 선택하세요');return [{...t,trimEnd:at,fadeOut:0,fx:structuredClone(t.fx)},{...t,name:t.name+' · B',trimStart:at,offset:t.offset+at-start,fadeIn:0,fx:structuredClone(t.fx)}]}

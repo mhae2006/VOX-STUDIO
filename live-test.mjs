@@ -1,0 +1,2 @@
+import assert from 'node:assert/strict';import {LiveMixer} from './live.mjs';
+let src='desc:test\nslider1:1<0,2,0.1>Gain\n@sample\nspl0*=slider1; spl1*=slider1;';let t={l:Float32Array.of(.25,.25,.25,.25),r:Float32Array.of(.25,.25,.25,.25),offset:0,db:0,pan:0,fx:[{src,values:{slider1:1}}]};let m=new LiveMixer([t],[],48000),l=new Float32Array(2),r=new Float32Array(2);assert.equal(m.block(l,r),true);assert.equal(l[0],.25);m.update(0,0,'slider1',2);assert.equal(m.block(l,r),false);assert.equal(l[0],.5);assert.equal(r[1],.5);console.log('live block and parameter update PASS');
