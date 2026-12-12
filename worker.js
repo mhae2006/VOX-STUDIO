@@ -1,16 +1,29 @@
-import { chain, wav } from './render.mjs';
+import { chain, wav } from './render.mjs?v=5';
 
 // Keep one chain alive across packets, including delay lines and @block state.
 let fx, rate, total, delay, position;
-self.onmessage = ({ data: { left, right, init } }) => {
+self.onmessage = ({ data }) => {
+  const { left, right } = data;
+  // Clients predating streaming submit the complete file in one request.
+  const init =
+    data.init ??
+    (Array.isArray(data.plugins)
+      ? { rate: data.rate, total: left.length, plugins: data.plugins }
+      : null);
   try {
     if (init) {
+      if (init.protocol != null && init.protocol !== 2)
+        throw Error('앱을 새로고침해 주세요.');
+      if (init.plugins != null && !Array.isArray(init.plugins))
+        throw Error('플러그인 목록 오류');
       rate = init.rate;
       total = init.total;
-      fx = chain(init.plugins, rate, true);
+      fx = chain(init.plugins ?? [], rate, true);
       delay = fx.reduce((n, e) => n + e.latency, 0);
       position = 0;
     }
+    if (!fx || position >= total || position + left.length > total)
+      throw Error('렌더링 요청 순서 오류 · 파일을 다시 선택하세요.');
     const frames = left.length;
     const last = position + frames === total;
     const count = frames + (last ? delay : 0);
@@ -30,7 +43,7 @@ self.onmessage = ({ data: { left, right, init } }) => {
       }
     }
     const out = wav(l, r, rate, 24);
-    self.postMessage({ out, last }, [out]);
+    self.postMessage({ out, last, protocol: 2 }, [out]);
   } catch (e) {
     self.postMessage({ error: e.message });
   }

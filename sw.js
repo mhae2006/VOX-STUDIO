@@ -1,39 +1,53 @@
-const key = 'vox-r4-compiled';
-self.addEventListener('install', (e) =>
-  e.waitUntil(
-    caches
-      .open(key)
-      .then((c) =>
-        c.addAll([
-          './',
-          './index.html',
-          './app.js',
-          './engine.mjs',
-          './render.mjs',
-          './worker.js',
-          './manifest.json',
-        ]),
-      ),
-  ),
+// The page and worker must agree on the packet protocol. Never look up
+// scripts across caches belonging to different releases or other apps.
+const key = 'vox-r5-packets';
+const files = [
+  './',
+  './index.html',
+  './app.js?v=5',
+  './engine.mjs?v=5',
+  './render.mjs?v=5',
+  './worker.js?v=5',
+  './manifest.json',
+];
+const assets = new Set(
+  files.map((file) => new URL(file, self.registration.scope).href),
 );
-self.addEventListener('fetch', (e) => {
-  if (
-    e.request.method === 'GET' &&
-    new URL(e.request.url).origin === self.location.origin
-  )
-    e.respondWith(caches.match(e.request).then((r) => r || fetch(e.request)));
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(key);
+      await cache.addAll(
+        [...assets].map((url) => new Request(url, { cache: 'reload' })),
+      );
+      await self.skipWaiting();
+    })(),
+  );
 });
-
-self.addEventListener('activate', (e) =>
-  e.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k.startsWith('vox-r') && k !== key)
-            .map((k) => caches.delete(k)),
-        ),
-      ),
-  ),
-);
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    (async () => {
+      await self.clients.claim();
+      for (const old of [
+        'vox-r1-rc1',
+        'vox-r1-rc2',
+        'vox-r1-bus1',
+        'vox-r2-simple',
+        'vox-r3-stream',
+        'vox-r4-compiled',
+      ]) {
+        await caches.delete(old);
+      }
+    })(),
+  );
+});
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET' || !assets.has(request.url)) return;
+  event.respondWith(
+    (async () => {
+      const cache = await caches.open(key);
+      return (await cache.match(request)) || fetch(request);
+    })(),
+  );
+});

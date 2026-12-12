@@ -66,3 +66,26 @@ assert.deepEqual(
 console.log(
   'PASS: streaming matches full render including latency and final block',
 );
+
+// A cached single-file client may still post its original top-level fields.
+onmessage({ data: { left: x, right: x, rate: 48000, plugins: [] } });
+assert.equal(result.last, true);
+assert.deepEqual(Buffer.from(result.out), Buffer.from(wav(x, x, 48000, 24)));
+onmessage({
+  data: {
+    left: x,
+    right: x,
+    init: { protocol: 2, total: x.length, rate: 48000 },
+  },
+});
+assert.equal(result.protocol, 2);
+assert.deepEqual(Buffer.from(result.out), Buffer.from(wav(x, x, 48000, 24)));
+onmessage({
+  data: {
+    left: x,
+    right: x,
+    init: { protocol: 2, total: x.length, rate: 48000, plugins: {} },
+  },
+});
+assert.match(result.error, /플러그인/);
+console.log('PASS: old client, empty plugin list and invalid packet handling');

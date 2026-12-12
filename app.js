@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs';
+import { compile } from './engine.mjs?v=5';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -133,7 +133,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=5', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,
@@ -145,7 +145,7 @@ function render(delay = 0) {
           source.numberOfChannels > 1
             ? source.getChannelData(1).slice(sent, end)
             : left;
-        const init = sent === 0 ? { plugins, total, rate } : null;
+        const init = sent === 0 ? { plugins, total, rate, protocol: 2 } : null;
         sent = end;
         worker.postMessage(
           { left, right, init },
@@ -158,9 +158,11 @@ function render(delay = 0) {
         status('렌더링 실패 · ' + message);
       }
       worker.onerror = (e) => fail(e.message || '처리 오류');
-      worker.onmessage = ({ data: { out, last, error } }) => {
+      worker.onmessage = ({ data: { out, last, error, protocol } }) => {
         if (job !== worker) return;
         if (error) return fail(error);
+        if (protocol !== 2)
+          return fail('앱 버전이 일치하지 않습니다. 새로고침해 주세요.');
         const progress = Math.floor((sent / total) * 100);
         if (!last) send();
         if (!header) {
@@ -317,4 +319,6 @@ function draw() {
   });
 }
 if ('serviceWorker' in navigator)
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  navigator.serviceWorker
+    .register('./sw.js', { updateViaCache: 'none' })
+    .catch(() => {});
