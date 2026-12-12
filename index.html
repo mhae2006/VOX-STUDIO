@@ -1,1 +1,285 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#111820"><link rel="manifest" href="manifest.json"><title>VOX STUDIO</title><style>*{box-sizing:border-box}body{background:#111820;color:#e5edf4;font:15px system-ui;margin:0}main{max-width:1000px;margin:auto;padding:16px}h1{letter-spacing:4px;margin:0}small{color:#9aafbd}section{background:#1b2733;border:1px solid #304252;border-radius:12px;padding:12px;margin:12px 0}button,select,input{font:inherit;color:inherit;background:#263747;border:1px solid #435767;border-radius:7px;padding:9px;margin:3px;max-width:100%}button{min-height:44px}button:disabled{opacity:.45}input[type=range]{width:100%;accent-color:#65d6b9;padding:0}input[type=number]{width:95px}label{display:block;margin:6px 0}canvas{width:100%;height:56px;background:#101820;border-radius:6px}audio{width:100%}.accent{background:#216b5c}.row{display:flex;flex-wrap:wrap;align-items:center;gap:5px}progress{width:100%} .active{background:#216b5c}h3{margin:6px 0}</style><main><h1>VOX STUDIO</h1><small>R1.0 RC1 · MOBILE WORKSTATION · 실시간 DSP 실험</small><section><button id="undo" disabled>실행 취소</button><button id="redo" disabled>다시 실행</button><button id="recover">자동 저장 복구</button><p id="recoveryStatus" role="status">자동 저장 대기</p><button id="newProject">새 프로젝트</button><button id="projectSave">프로젝트 저장</button><label>프로젝트 열기 <input id="projectLoad" type="file" accept=".json"></label></section><section><label>음성 트랙 추가 <input id="audio" type="file" multiple></label><section><h3>마이크 녹음</h3><button id="recStart" class="accent">녹음 시작</button><button id="recStop" disabled>녹음 종료</button><p id="recMeter" role="status">입력 대기</p><progress id="recLevel" max="1" value="0"></progress><small>32-bit Float PCM 모노 · 최대 5분 · 입력 모니터링 없음 · 마이크 권한 필요</small></section><button id="master">마스터 FX</button><div id="tracks"></div></section><section><h3 id="target">마스터 FX</h3><label>외부 JSFX 불러오기 <input id="fx" type="file" multiple></label><div id="chain"></div><section><h3>개인 JSFX 라이브러리</h3><label>등록 (FX에 자동 추가하지 않음)<input id="libImport" type="file" multiple></label><input id="libSearch" placeholder="이름 또는 분류 검색"><label><input id="libFav" type="checkbox">즐겨찾기만</label><div id="libItems"></div><h3>FX 프리셋</h3><input id="presetName" placeholder="프리셋 이름"><button id="presetSave">현재 체인 저장</button><button id="singleSave">선택 FX 저장</button><select id="singlePick" aria-label="저장할 FX"></select><div id="presets"></div><button id="copyChain">현재 체인 복사</button><button id="pasteChain">체인 붙여넣기</button><p id="libStatus" role="status"></p></section></section><section><div class="row"><button class="accent" id="render">믹싱 렌더링</button><button id="cancel" disabled>취소</button><button id="dry">원본 합산 듣기</button><select id="bits"><option value="24">24-bit PCM</option><option value="16">16-bit PCM</option><option value="32">32-bit Float</option></select><button id="save" disabled>WAV 저장</button></div><button id="liveStart">실시간 시험 재생</button><button id="liveStop">정지</button><p id="cpu">DSP 블록 부하 —</p><p id="meter">Peak −∞ dBFS · RMS −∞ dBFS</p><p id="loudness">LUFS-I −∞ · S −∞ · M −∞ · 추정 TP −∞ dBTP</p><canvas id="spectrum" width="600" height="120" style="height:120px" aria-label="실시간 모노 합산 스펙트럼"></canvas><small>스펙트럼 · 모노 합산 · 20 Hz–20 kHz</small><progress id="progress" max="1" value="0"></progress><p id="status" role="status">음성 파일을 추가하세요.</p><label><input type="checkbox" id="loop"> 반복 재생</label><audio id="player" controls></audio></section></main><script type="module" src="app.js"></script></html>
+<!doctype html>
+<html lang="ko">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><meta name="theme-color" content="#111820" /><link
+    rel="manifest"
+    href="manifest.json"
+  /><title>VOX STUDIO</title
+  ><style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #111820;
+      color: #e5edf4;
+      font: 15px system-ui;
+      margin: 0;
+    }
+    main {
+      max-width: 1000px;
+      margin: auto;
+      padding: 16px;
+    }
+    h1 {
+      letter-spacing: 4px;
+      margin: 0;
+    }
+    small {
+      color: #9aafbd;
+    }
+    section {
+      background: #1b2733;
+      border: 1px solid #304252;
+      border-radius: 12px;
+      padding: 12px;
+      margin: 12px 0;
+    }
+    button,
+    select,
+    input {
+      font: inherit;
+      color: inherit;
+      background: #263747;
+      border: 1px solid #435767;
+      border-radius: 7px;
+      padding: 9px;
+      margin: 3px;
+      max-width: 100%;
+    }
+    button {
+      min-height: 44px;
+    }
+    button:disabled {
+      opacity: 0.45;
+    }
+    input[type='range'] {
+      width: 100%;
+      accent-color: #65d6b9;
+      padding: 0;
+    }
+    input[type='number'] {
+      width: 95px;
+    }
+    label {
+      display: block;
+      margin: 6px 0;
+    }
+    canvas {
+      width: 100%;
+      height: 56px;
+      background: #101820;
+      border-radius: 6px;
+    }
+    audio {
+      width: 100%;
+    }
+    .accent {
+      background: #216b5c;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+    progress {
+      width: 100%;
+    }
+    .active {
+      background: #216b5c;
+    }
+    h3 {
+      margin: 6px 0;
+    }
+    summary {
+      cursor: pointer;
+      padding: 10px 0;
+      color: #a5e7d9;
+      font-weight: 600;
+    }
+    details {
+      border-top: 1px solid #364958;
+      margin-top: 8px;
+    }
+    h3,
+    small {
+      overflow-wrap: anywhere;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:hover,
+    button:focus-visible {
+      border-color: #65d6b9;
+    }
+    #transport {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: #111820ee;
+      padding: 6px 0;
+      border-bottom: 1px solid #435767;
+    }
+    #status {
+      font-size: 13px;
+      margin: 3px;
+      color: #bcd3df;
+    }
+    #target {
+      scroll-margin-top: 140px;
+    }
+    #tracks section {
+      background: #14212b;
+    }
+    input[type='file'] {
+      width: 100%;
+      margin: 4px 0;
+    }
+    #tracks select {
+      max-width: 55%;
+    }
+    #tracks label {
+      font-size: 14px;
+    }
+    #tracks button {
+      padding: 7px;
+      font-size: 14px;
+    }
+    #tracks canvas {
+      margin: 6px 0;
+    }
+    #tracks details input {
+      vertical-align: middle;
+    }
+    #tracks section > button:nth-of-type(2) {
+      background: #216b5c;
+    }
+    #tracks section > button:nth-of-type(4) {
+      color: #86ebd2;
+    }
+    #tracks section > button.active {
+      background: #885028;
+    }
+    #meter,
+    #loudness,
+    #cpu {
+      font-size: 13px;
+    }
+    #transport button {
+      margin: 2px;
+    }
+    main {
+      max-width: 800px;
+      padding: 12px;
+    }
+  </style>
+  <main>
+    <h1>VOX STUDIO</h1>
+    <small>MIXER · 2 BUS</small>
+    <div id="transport">
+      <button id="liveStart" class="accent">▶ 전체 듣기</button
+      ><button id="liveStop">■ 정지</button>
+      <p id="status" role="status">음성을 추가하거나 녹음하세요.</p>
+    </div>
+    <section>
+      <button id="undo" disabled>실행 취소</button
+      ><button id="redo" disabled>다시 실행</button>
+      <details>
+        <summary>프로젝트 관리</summary>
+        <button id="recover">자동 저장 복구</button>
+        <p id="recoveryStatus" role="status">자동 저장 대기</p>
+        <button id="newProject">새 프로젝트</button
+        ><button id="projectSave">프로젝트 저장</button
+        ><label
+          >프로젝트 열기 <input id="projectLoad" type="file" accept=".json"
+        /></label>
+      </details>
+    </section>
+    <section>
+      <label>음성 트랙 추가 <input id="audio" type="file" multiple /></label>
+      <details>
+        <summary>마이크 녹음</summary>
+        <button id="recStart" class="accent">녹음 시작</button
+        ><button id="recStop" disabled>녹음 종료</button>
+        <p id="recMeter" role="status">입력 대기</p>
+        <progress id="recLevel" max="1" value="0"></progress
+        ><small
+          >32-bit Float PCM 모노 · 최대 5분 · 입력 모니터링 없음 · 마이크 권한
+          필요</small
+        >
+      </details>
+      <div id="tracks"></div>
+    </section>
+    <section>
+      <div class="row">
+        <button id="bus0">버스 A FX</button><button id="bus1">버스 B FX</button
+        ><button id="master">마스터 FX</button>
+      </div>
+      <h3 id="target">마스터 FX</h3>
+      <label>외부 JSFX 불러오기 <input id="fx" type="file" multiple /></label>
+      <div id="chain"></div>
+      <details>
+        <summary>JSFX 라이브러리 · 프리셋</summary>
+        <label
+          >등록 (FX에 자동 추가하지 않음)<input
+            id="libImport"
+            type="file"
+            multiple /></label
+        ><input id="libSearch" placeholder="이름 또는 분류 검색" /><label
+          ><input id="libFav" type="checkbox" />즐겨찾기만</label
+        >
+        <div id="libItems"></div>
+        <h3>FX 프리셋</h3>
+        <input id="presetName" placeholder="프리셋 이름" /><button
+          id="presetSave"
+        >
+          현재 체인 저장</button
+        ><button id="singleSave">선택 FX 저장</button
+        ><select id="singlePick" aria-label="저장할 FX"></select>
+        <div id="presets"></div>
+        <button id="copyChain">현재 체인 복사</button
+        ><button id="pasteChain">체인 붙여넣기</button>
+        <p id="libStatus" role="status"></p>
+      </details>
+    </section>
+    <section>
+      <details>
+        <summary>WAV 내보내기 · 원본 합산</summary>
+        <div class="row">
+          <button class="accent" id="render">믹싱 렌더링</button
+          ><button id="cancel" disabled>취소</button
+          ><button id="dry">원본 합산 듣기</button
+          ><select id="bits">
+            <option value="24">24-bit PCM</option>
+            <option value="16">16-bit PCM</option>
+            <option value="32">32-bit Float</option></select
+          ><button id="save" disabled>WAV 저장</button>
+        </div>
+      </details>
+      <details id="analysis">
+        <summary>실시간 주파수 · 레벨</summary>
+        <label
+          ><input type="checkbox" id="measure" /> LUFS · True Peak 측정 (다음
+          재생부터)</label
+        >
+        <p id="cpu">DSP 블록 부하 —</p>
+        <p id="meter">Peak −∞ dBFS · RMS −∞ dBFS</p>
+        <p id="loudness">LUFS-I −∞ · S −∞ · M −∞ · 추정 TP −∞ dBTP</p>
+        <canvas
+          id="spectrum"
+          width="600"
+          height="120"
+          style="height: 120px"
+          aria-label="실시간 모노 합산 스펙트럼"
+        ></canvas
+        ><small>스펙트럼 · 모노 합산 · 20 Hz–20 kHz</small>
+      </details>
+      <progress id="progress" max="1" value="0"></progress
+      ><label><input type="checkbox" id="loop" /> 반복 재생</label
+      ><audio id="player" controls></audio>
+    </section>
+  </main>
+  <script type="module" src="app.js"></script>
+</html>
