@@ -23,8 +23,11 @@ for (const off of [true, false]) {
     data: {
       left: x,
       right: x,
-      rate: 48000,
-      plugins: [{ src, values: { slider1: 3 }, off }],
+      init: {
+        total: x.length,
+        rate: 48000,
+        plugins: [{ src, values: { slider1: 3 }, off }],
+      },
     },
   });
   assert.equal(result.error, undefined);
@@ -35,3 +38,31 @@ for (const off of [true, false]) {
   );
 }
 console.log('PASS: bypass and processed WAV');
+const delayFx = {
+  src: '@init\npdc_delay=2;\n@block\ng+=0.1;\n@sample\nspl0=z;z=y;y=spl1*g;spl1=spl0;',
+  values: {},
+};
+const input = Float32Array.from(
+  { length: 55001 },
+  (_, i) => Math.sin(i / 50) * 0.01,
+);
+const init = { plugins: [delayFx], rate: 48000, total: input.length };
+const reference = process(
+  input,
+  input,
+  chain(init.plugins, 48000),
+  input.length,
+);
+const parts = [];
+for (let i = 0; i < input.length; i += 24576) {
+  const left = input.slice(i, i + 24576);
+  onmessage({ data: { left, right: left, init: i === 0 ? init : null } });
+  parts.push(Buffer.from(result.out, 44));
+}
+assert.deepEqual(
+  Buffer.concat(parts),
+  Buffer.from(wav(...reference, 48000, 24), 44),
+);
+console.log(
+  'PASS: streaming matches full render including latency and final block',
+);

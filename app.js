@@ -1,62 +1,200 @@
 import { compile } from './engine.mjs';
 const $ = (id) => document.getElementById(id);
-const player = $('player'),
-  play = $('play'),
+const play = $('play'),
   save = $('save');
-let source, job, timer, url;
+let source, job, timer, url, context;
 const plugins = [];
 const status = (text) => ($('status').textContent = text);
 const error = (text) => ($('error').textContent = text);
 $('open').onclick = () => $('audio').click();
 $('add').onclick = () => $('fx').click();
 
-// Invalidate playback and download together whenever the signal changes.
+// Store only one copy of each PCM packet. Decode a small lookahead for playback.
+let packets = [],
+  cursor = 0,
+  playing = false,
+  complete = false;
+const scheduled = [];
+function pause(reset = false) {
+  playing = false;
+  const first = scheduled[0];
+  if (first && !reset) {
+    cursor = first.index;
+    offset = Math.min(
+      first.frames,
+      first.offset +
+        Math.max(
+          0,
+          Math.floor((context.currentTime - first.start) * source.sampleRate),
+        ),
+    );
+  }
+  for (const item of scheduled) {
+    item.node.onended = null;
+    item.node.stop();
+  }
+  scheduled.length = 0;
+  if (reset) {
+    cursor = 0;
+    offset = 0;
+  }
+  play.textContent = '▶ 재생';
+}
+let offset = 0,
+  buffering = false;
+function pump() {
+  if (!playing || context?.state !== 'running') return;
+  // If DSP falls behind, rebuild a queue instead of playing isolated packets.
+  if (buffering && !complete && packets.length - cursor < 8) return;
+  buffering = false;
+  while (cursor < packets.length && scheduled.length < 4) {
+    const pcm = packets[cursor];
+    const frames = pcm.byteLength / 6;
+    if (offset >= frames) {
+      cursor++;
+      offset = 0;
+      continue;
+    }
+    const buf = context.createBuffer(2, frames, source.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const samples = buf.getChannelData(c);
+      for (let i = 0, j = c * 3; i < frames; i++, j += 6)
+        samples[i] =
+          ((pcm[j] << 8) | (pcm[j + 1] << 16) | (pcm[j + 2] << 24)) /
+          2147483648;
+    }
+    const node = context.createBufferSource();
+    node.buffer = buf;
+    node.connect(context.destination);
+    const start = Math.max(
+      context.currentTime + 0.01,
+      scheduled.at(-1)?.end ?? 0,
+    );
+    const item = {
+      node,
+      index: cursor++,
+      frames,
+      start,
+      offset,
+      end: start + (frames - offset) / source.sampleRate,
+    };
+    scheduled.push(item);
+    node.onended = () => {
+      const i = scheduled.indexOf(item);
+      if (i < 0) return;
+      scheduled.splice(i, 1);
+      pump();
+    };
+    node.start(start, offset / source.sampleRate);
+    offset = 0;
+  }
+  if (!scheduled.length && complete) pause(true);
+  else if (!scheduled.length && cursor > 0) {
+    buffering = true;
+    status('FX 처리 대기 중 · 소리가 준비되면 이어서 재생합니다');
+  }
+}
+play.onclick = async () => {
+  if (playing) return pause();
+  try {
+    context ??= new AudioContext({ sampleRate: source.sampleRate });
+    playing = true;
+    play.textContent = 'Ⅱ 일시정지';
+    await context.resume();
+    pump();
+  } catch (e) {
+    pause(true);
+    status('재생 실패 · ' + e.message);
+  }
+};
 function invalidate() {
   clearTimeout(timer);
   job?.terminate();
   job = null;
-  player.pause();
+  pause(true);
+  packets = [];
+  buffering = false;
+  complete = false;
   play.disabled = true;
   save.removeAttribute('href');
   save.setAttribute('aria-disabled', 'true');
-  if (url) {
-    player.removeAttribute('src');
-    player.load();
-    URL.revokeObjectURL(url);
-    url = null;
-  }
+  if (url) URL.revokeObjectURL(url);
+  url = null;
 }
 function render(delay = 0) {
+  const resume = playing;
   invalidate();
   if (!source) return;
-  status('렌더링 중…');
+  if (resume) {
+    playing = true;
+    play.textContent = 'Ⅱ 일시정지';
+    play.disabled = false;
+  }
+  status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = new Worker('./worker.js', { type: 'module' });
-      job = worker;
-      function finish({ out, error }) {
+      const worker = (job = new Worker('./worker.js', { type: 'module' }));
+      const total = source.length,
+        rate = source.sampleRate;
+      let sent = 0,
+        header;
+      function send() {
+        const end = Math.min(total, sent + 24576);
+        const left = source.getChannelData(0).slice(sent, end);
+        const right =
+          source.numberOfChannels > 1
+            ? source.getChannelData(1).slice(sent, end)
+            : left;
+        const init = sent === 0 ? { plugins, total, rate } : null;
+        sent = end;
+        worker.postMessage(
+          { left, right, init },
+          left === right ? [left.buffer] : [left.buffer, right.buffer],
+        );
+      }
+      function fail(message) {
         if (job !== worker) return;
+        invalidate();
+        status('렌더링 실패 · ' + message);
+      }
+      worker.onerror = (e) => fail(e.message || '처리 오류');
+      worker.onmessage = ({ data: { out, last, error } }) => {
+        if (job !== worker) return;
+        if (error) return fail(error);
+        const progress = Math.floor((sent / total) * 100);
+        if (!last) send();
+        if (!header) {
+          header = out.slice(0, 44);
+          const view = new DataView(header);
+          view.setUint32(4, 36 + total * 6, true);
+          view.setUint32(40, total * 6, true);
+        }
+        if (out.byteLength > 44) packets.push(new Uint8Array(out, 44));
+        if (packets.length) {
+          play.disabled = false;
+          if (!last)
+            status(
+              (buffering ? 'FX 처리 대기 중 · ' : '재생 가능 · ') +
+                'WAV 준비 ' +
+                progress +
+                '%',
+            );
+        }
+        complete = last;
+        pump();
+        if (!last) return;
         worker.terminate();
         job = null;
-        if (error) return status('렌더링 실패 · ' + error);
-        url = URL.createObjectURL(new Blob([out], { type: 'audio/wav' }));
-        player.src = url;
-        play.disabled = false;
+        url = URL.createObjectURL(
+          new Blob([header, ...packets], { type: 'audio/wav' }),
+        );
         save.href = url;
         save.setAttribute('aria-disabled', 'false');
         status(
           plugins.some((p) => !p.off) ? 'FX 적용 완료' : '원본 재생 준비 완료',
         );
-      }
-      worker.onmessage = (e) => finish(e.data);
-      worker.onerror = (e) => finish({ error: e.message || '처리 오류' });
-      const left = source.getChannelData(0).slice();
-      const right =
-        source.numberOfChannels > 1 ? source.getChannelData(1).slice() : left;
-      worker.postMessage(
-        { left, right, rate: source.sampleRate, plugins },
-        left === right ? [left.buffer] : [left.buffer, right.buffer],
-      );
+      };
+      send();
     } catch (e) {
       invalidate();
       status('렌더링 실패 · ' + e.message);
@@ -178,19 +316,5 @@ function draw() {
     root.append(card);
   });
 }
-play.onclick = async () => {
-  if (!player.paused) {
-    player.pause();
-    return;
-  }
-  try {
-    await player.play();
-  } catch (e) {
-    if (e.name !== 'AbortError') status('재생 실패 · ' + e.message);
-  }
-};
-player.onplay = () => (play.textContent = 'Ⅱ 일시정지');
-player.onpause = () => (play.textContent = '▶ 재생');
-player.onended = () => (play.textContent = '▶ 재생');
 if ('serviceWorker' in navigator)
   navigator.serviceWorker.register('./sw.js').catch(() => {});
