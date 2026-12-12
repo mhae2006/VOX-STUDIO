@@ -1,4 +1,16 @@
-import { compile } from './engine.mjs?v=5';
+import { panel } from './gfx.mjs?v=9';
+const panels = new WeakMap();
+let snapshots = [];
+function displayMeters(frame) {
+  const readings = snapshots[starts.findLastIndex((start) => start <= frame)];
+  let active = 0;
+  for (const plugin of plugins) {
+    if (plugin.off) continue;
+    panels.get(plugin)?.meters(readings?.[active]);
+    active++;
+  }
+}
+import { compile } from './engine.mjs?v=9';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -79,6 +91,7 @@ function position() {
 function updateHead() {
   if (!source) return;
   const frame = position();
+  displayMeters(frame);
   $('head').style.left = percent(frame);
   $('clock').textContent =
     seconds(frame) + ' / ' + seconds(source.length) + '초';
@@ -319,6 +332,7 @@ function invalidate() {
   job?.terminate();
   job = null;
   pause(true);
+  snapshots = [];
   packets = [];
   starts = [];
   ready = 0;
@@ -342,7 +356,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=5', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=9', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,
@@ -367,7 +381,7 @@ function render(delay = 0) {
         status('렌더링 실패 · ' + message);
       }
       worker.onerror = (e) => fail(e.message || '처리 오류');
-      worker.onmessage = ({ data: { out, last, error, protocol } }) => {
+      worker.onmessage = ({ data: { out, last, error, protocol, meters } }) => {
         if (job !== worker) return;
         if (error) return fail(error);
         if (protocol !== 2)
@@ -381,6 +395,7 @@ function render(delay = 0) {
           view.setUint32(40, total * 6, true);
         }
         if (out.byteLength > 44) {
+          snapshots.push(meters);
           starts.push(ready);
           ready += (out.byteLength - 44) / 6;
           packets.push(new Uint8Array(out, 44));
@@ -499,6 +514,36 @@ function draw() {
     };
     row.append(title, toggle, remove);
     card.append(row);
+    const controls = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '슬라이더 조절';
+    controls.append(summary);
+    const inputs = new Map();
+    function syncValues() {
+      for (const [key, { range, value }] of inputs) {
+        range.value = plugin.values[key];
+        value.textContent = plugin.values[key];
+      }
+      render(250);
+    }
+    let view;
+    function fallback() {
+      controls.open = true;
+      summary.textContent = '기본 슬라이더 · 지원하지 않는 플러그인 화면';
+    }
+    try {
+      view = panel(plugin, syncValues, fallback);
+    } catch {
+      fallback();
+    }
+    if (view) {
+      panels.set(plugin, view);
+      card.append(view.canvas);
+    } else panels.delete(plugin);
+    if (!view && !controls.open) {
+      controls.open = true;
+      summary.hidden = true;
+    }
     for (const s of plugin.sliders) {
       const label = document.createElement('label'),
         range = document.createElement('input'),
@@ -515,12 +560,16 @@ function draw() {
       range.oninput = () => {
         value.textContent = range.value;
         plugin.values[s.key] = range.valueAsNumber;
+        view?.redraw();
         render(250);
       };
       label.append(value, range);
-      card.append(label);
+      inputs.set(s.key, { range, value });
+      controls.append(label);
     }
+    if (inputs.size) card.append(controls);
     function sync() {
+      if (view) view.canvas.classList.toggle('bypassed', plugin.off);
       toggle.textContent = plugin.off ? '바이패스 중' : 'FX 적용 중';
       toggle.setAttribute('aria-pressed', String(plugin.off));
       card

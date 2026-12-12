@@ -396,12 +396,31 @@ export function compile(source, rate = 48000, fast = false) {
     }
     return accelerated;
   }
-  function parse(s, emit) {
+  function parse(s, emit, graphics = false) {
     let t = [],
       re =
         /\s*(?:(\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)|([a-z_$][\w.$]*)|(===|!==|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|\/=|[=+\-*/%^(),;?:!<>\[\]]))/iy,
       p = 0;
     while (s.slice(p).trim()) {
+      if (graphics) {
+        const match = /^\s*("(?:[^"\\]|\\.)*"|'[^']{1,4}'|#\w+|&(?!&))/.exec(
+          s.slice(p),
+        );
+        if (match) {
+          const token = match[1];
+          if (token.startsWith('"')) t.push({ text: JSON.parse(token) });
+          else if (token.startsWith("'"))
+            t.push(
+              [...token.slice(1, -1)].reduce(
+                (v, c) => v * 256 + c.charCodeAt(0),
+                0,
+              ),
+            );
+          else t.push(token.toLowerCase());
+          p += match[0].length;
+          continue;
+        }
+      }
       re.lastIndex = p;
       let m = re.exec(s);
       if (!m) throw Error('Unsupported syntax: ' + s.slice(p, p + 30));
@@ -438,6 +457,7 @@ export function compile(source, rate = 48000, fast = false) {
     }
     function atom() {
       let x = t[i++];
+      if (graphics && typeof x === 'object') return () => x.text;
       if (typeof x === 'number') return emit ? emit.number(x) : () => x;
       if (x === '(') {
         let f = seq(')');
@@ -449,7 +469,7 @@ export function compile(source, rate = 48000, fast = false) {
         if (emit) return emit.unary(x, f);
         return () => (x === '-' ? -f() : x === '!' ? +!truth(f()) : f());
       }
-      if (typeof x !== 'string' || !/^[$a-z_]/.test(x))
+      if (typeof x !== 'string' || !/^[$#a-z_]/.test(x))
         throw Error('Expected expression');
       if (take('(')) {
         let a = [];
@@ -466,6 +486,15 @@ export function compile(source, rate = 48000, fast = false) {
           } while (take(','));
           need(')');
         }
+        if (graphics && x === 'gfx_measurestr' && a.length === 3)
+          return () => {
+            const [w, h] = fn.gfx_measurestr(a[0]());
+            a[1].set(w);
+            a[2].set(h);
+            return w;
+          };
+        if (graphics && x === 'sprintf' && a.length >= 2)
+          return () => a[0].set(fn.sprintf(...a.slice(1).map(val)));
         if (emit) return emit.call(x, a);
         if (x === 'while' && a.length === 1)
           return () => {
@@ -550,6 +579,7 @@ export function compile(source, rate = 48000, fast = false) {
       '?': 2,
       '||': 3,
       '&&': 4,
+      '&': 6,
       '==': 5,
       '!=': 5,
       '===': 5,
@@ -611,6 +641,8 @@ export function compile(source, rate = 48000, fast = false) {
           if (op === '||') return +(truth(x) || truth(b()));
           let y = b();
           switch (op) {
+            case '&':
+              return x & y;
             case '+':
               return x + y;
             case '-':
@@ -697,7 +729,40 @@ export function compile(source, rate = 48000, fast = false) {
   };
   run(init);
   run(slider);
+  const meterNames =
+    fast && sections.gfx
+      ? [...new Set(sections.gfx.toLowerCase().match(/[a-z_]\w*/g))]
+          .filter(
+            (name) =>
+              !/^slider\d+$/.test(name) &&
+              !name.startsWith('gfx_') &&
+              !name.startsWith('mouse_'),
+          )
+          .slice(0, 512)
+      : [];
   return {
+    meters() {
+      const values = Object.create(null);
+      for (const name of meterNames)
+        if (Number.isFinite(env[name])) values[name] = env[name];
+      return values;
+    },
+    graphics(create) {
+      if (fast || !sections.gfx) throw Error('No graphics');
+      Object.assign(fn, create(env));
+      const paint = parse(sections.gfx, null, true);
+      return (input, values, meters) => {
+        Object.assign(env, meters, values, input);
+        budget = 50000;
+        paint();
+        const next = {};
+        for (const { key, min, max } of sliders) {
+          if (!Number.isFinite(env[key])) throw Error('Invalid slider');
+          next[key] = Math.max(min, Math.min(max, env[key]));
+        }
+        return next;
+      };
+    },
     sliders,
     accelerated,
     get latency() {

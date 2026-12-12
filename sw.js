@@ -1,13 +1,14 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r8-selection';
+const key = 'vox-r9-gfx';
 const files = [
   './',
   './index.html',
-  './app.js?v=8',
-  './engine.mjs?v=5',
-  './render.mjs?v=5',
-  './worker.js?v=5',
+  './app.js?v=9',
+  './gfx.mjs?v=9',
+  './engine.mjs?v=9',
+  './render.mjs?v=9',
+  './worker.js?v=9',
   './manifest.json',
 ];
 const assets = new Set(
@@ -38,6 +39,7 @@ self.addEventListener('activate', (event) => {
         'vox-r5-packets',
         'vox-r6-loop',
         'vox-r7-zoom',
+        'vox-r8-selection',
       ]) {
         await caches.delete(old);
       }

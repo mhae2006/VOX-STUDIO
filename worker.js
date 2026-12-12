@@ -1,4 +1,4 @@
-import { chain, wav } from './render.mjs?v=5';
+import { chain, wav } from './render.mjs?v=9';
 
 // Keep one chain alive across packets, including delay lines and @block state.
 let fx, rate, total, delay, position;
@@ -43,7 +43,10 @@ self.onmessage = ({ data }) => {
       }
     }
     const out = wav(l, r, rate, 24);
-    self.postMessage({ out, last, protocol: 2 }, [out]);
+    self.postMessage(
+      { out, last, protocol: 2, meters: fx.map((e) => e.meters()) },
+      [out],
+    );
   } catch (e) {
     self.postMessage({ error: e.message });
   }
