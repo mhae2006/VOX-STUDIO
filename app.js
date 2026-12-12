@@ -26,7 +26,45 @@ let packets = [],
   buffering = false;
 const scheduled = [];
 const seconds = (frame) => (frame / source.sampleRate).toFixed(3);
-const percent = (frame) => (100 * frame) / source.length + '%';
+let left = 0,
+  span = 1,
+  overview,
+  gesture = null;
+const pointers = new Map();
+const minSpan = () =>
+  Math.min(source.length, Math.round(source.sampleRate * 0.05));
+const percent = (frame) => (100 * (frame - left)) / span + '%';
+function setView(size, anchor, fraction = 0.5) {
+  span = Math.min(source.length, Math.max(minSpan(), Math.round(size)));
+  left = Math.max(
+    0,
+    Math.min(source.length - span, Math.round(anchor - fraction * span)),
+  );
+  const pan = $('pan');
+  pan.max = source.length - span;
+  pan.value = left;
+  $('navigation').hidden = span === source.length;
+  $('zoomOut').disabled = $('full').disabled = span === source.length;
+  $('zoomIn').disabled = span === minSpan();
+  $('scale').textContent = seconds(left) + ' – ' + seconds(left + span) + '초';
+  drawWave();
+  showRange();
+  updateHead();
+}
+function zoom(factor) {
+  const target = loop ? (first + last) / 2 : position();
+  setView(
+    span * factor,
+    target >= left && target <= left + span ? target : left + span / 2,
+  );
+}
+$('zoomIn').onclick = () => zoom(0.5);
+$('zoomOut').onclick = () => zoom(2);
+$('full').onclick = () => setView(source.length, 0);
+$('fit').onclick = () => setView((last - first) * 1.25, (first + last) / 2);
+$('pan').oninput = (e) => setView(span, e.target.valueAsNumber, 0);
+$('back').onclick = () => setView(span, left - span * 0.4, 0);
+$('next').onclick = () => setView(span, left + span * 0.4, 0);
 function position() {
   if (!scheduled.length) return cursor;
   const now = context.currentTime;
@@ -50,8 +88,9 @@ function showRange(a = first, b = last, active = loop) {
   from.value = seconds(a);
   to.value = seconds(b);
   $('region').style.left = percent(a);
-  $('region').style.width = percent(b - a);
-  $('region').hidden = !active;
+  $('region').style.width = (100 * (b - a)) / span + '%';
+  $('region').hidden = !active || b <= left || a >= left + span;
+  $('fit').disabled = first === 0 && last === source.length;
   repeat.setAttribute('aria-pressed', String(active));
   repeat.textContent = active ? '↻ 반복 켜짐' : '↻ 구간 반복';
 }
@@ -62,25 +101,42 @@ function setupWave() {
   drag = null;
   $('selection').hidden = false;
   from.max = to.max = Math.ceil(source.duration * 1000) / 1000;
+  pointers.clear();
+  gesture = null;
+  // Cache coarse peaks once. At high zoom read the actual source samples.
+  overview = new Float32Array(Math.ceil(source.length / 256));
+  for (let c = 0; c < Math.min(2, source.numberOfChannels); c++) {
+    const data = source.getChannelData(c);
+    for (let i = 0; i < data.length; i++)
+      overview[i >> 8] = Math.max(overview[i >> 8], Math.abs(data[i]));
+  }
+  setView(source.length, 0);
+}
+function drawWave() {
   const canvas = $('peaks'),
     ctx = canvas.getContext('2d');
-  const channels = Array.from(
-    { length: Math.min(2, source.numberOfChannels) },
-    (_, i) => source.getChannelData(i),
-  );
+  const step = span >= canvas.width * 256 ? 256 : 1;
+  const channels =
+    step === 256
+      ? [overview]
+      : Array.from({ length: Math.min(2, source.numberOfChannels) }, (_, i) =>
+          source.getChannelData(i),
+        );
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = '#83c9c1';
   for (let x = 0; x < canvas.width; x += 3) {
-    const a = Math.floor((x * source.length) / canvas.width),
-      b = Math.ceil(((x + 3) * source.length) / canvas.width);
+    const a = Math.floor((left + (x * span) / canvas.width) / step);
+    const b = Math.ceil((left + ((x + 3) * span) / canvas.width) / step);
     let peak = 0;
     for (const ch of channels)
       for (let j = a; j < b; j++) peak = Math.max(peak, Math.abs(ch[j]));
-    const h = Math.min(78, Math.max(1, peak * 78));
+    // Compress the display scale so low-level room tone stays visible.
+    const h = Math.min(
+      78,
+      Math.max(1, (Math.log1p(peak * 1000) / Math.log(1001)) * 78),
+    );
     ctx.fillRect(x, 80 - h, 2, 2 * h);
   }
-  showRange();
-  updateHead();
 }
 function select(a, b, active, frame) {
   const resume = playing;
@@ -99,7 +155,10 @@ function select(a, b, active, frame) {
   }
 }
 repeat.onclick = () => select(first, last, !loop, loop ? position() : first);
-$('reset').onclick = () => select(0, source.length, false, 0);
+$('reset').onclick = () => {
+  select(0, source.length, false, 0);
+  setView(source.length, 0);
+};
 function changeRange() {
   const a = Math.round(from.valueAsNumber * source.sampleRate);
   const b = Math.min(
@@ -117,25 +176,54 @@ function changeRange() {
 }
 const hint = $('hint').textContent;
 from.onchange = to.onchange = changeRange;
-function frameAt(e) {
+function fraction(x) {
   const rect = wave.getBoundingClientRect();
-  return Math.round(
-    source.length *
-      Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
-  );
+  return Math.min(1, Math.max(0, (x - rect.left) / rect.width));
+}
+const frameAt = (e) => left + Math.round(span * fraction(e.clientX));
+function pair() {
+  const [a, b] = pointers.values();
+  return {
+    distance: Math.max(1, Math.abs(b - a)),
+    center: fraction((a + b) / 2),
+  };
 }
 wave.onpointerdown = (e) => {
-  if (!e.isPrimary || e.button !== 0) return;
+  if (e.button !== 0 || pointers.size >= 2 || !source) return;
   wave.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, e.clientX);
+  if (pointers.size === 2) {
+    drag = null;
+    showRange();
+    const { distance, center } = pair();
+    gesture = { anchor: left + span * center, size: span, distance };
+    return;
+  }
   drag = { id: e.pointerId, anchor: frameAt(e), x: e.clientX };
 };
 wave.onpointermove = (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, e.clientX);
+  if (gesture && pointers.size === 2) {
+    const { distance, center } = pair();
+    setView(
+      (gesture.size * gesture.distance) / distance,
+      gesture.anchor,
+      center,
+    );
+    return;
+  }
   if (drag?.id !== e.pointerId) return;
   const a = drag.anchor,
     b = frameAt(e);
   showRange(Math.min(a, b), Math.max(a, b), true);
 };
+function release(e) {
+  pointers.delete(e.pointerId);
+  if (!pointers.size) gesture = null;
+}
 wave.onpointerup = (e) => {
+  release(e);
   if (drag?.id !== e.pointerId) return;
   const { anchor: a, x } = drag,
     b = frameAt(e);
@@ -144,7 +232,8 @@ wave.onpointerup = (e) => {
     select(first, last, loop && b >= first && b < last, b);
   else select(Math.min(a, b), Math.max(a, b), true, Math.min(a, b));
 };
-wave.onlostpointercapture = (e) => {
+wave.onpointercancel = wave.onlostpointercapture = (e) => {
+  release(e);
   if (drag?.id === e.pointerId) {
     drag = null;
     showRange();
@@ -365,6 +454,9 @@ $('audio').onchange = async (e) => {
   $('selection').hidden = true;
   loop = false;
   drag = null;
+  pointers.clear();
+  gesture = null;
+  overview = null;
   source = null;
   invalidate();
   error('');

@@ -206,6 +206,37 @@
         font-size: 13px;
         margin-top: 6px;
       }
+      #tools,
+      #navigation:not([hidden]) {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin: 6px 0;
+      }
+      #selection #tools button,
+      #selection #navigation button {
+        padding: 6px;
+        min-width: 38px;
+        flex: auto;
+        white-space: nowrap;
+      }
+      #selection #pan {
+        padding: 0;
+        min-width: 0;
+        flex: 1;
+        height: 40px;
+        margin: 0;
+      }
+      #scale {
+        display: block;
+        text-align: center;
+        font: 13px monospace;
+        color: #78efd2;
+        margin: 5px 0;
+      }
+      #wave {
+        height: 106px;
+      }
     </style>
   </head>
   <body>
@@ -234,6 +265,13 @@
         <p id="name">선택한 파일 없음</p>
         <div id="selection" hidden>
           <span id="clock"></span>
+          <div id="tools">
+            <button id="zoomOut" aria-label="파형 축소">−</button
+            ><button id="zoomIn" aria-label="파형 확대">＋</button
+            ><button id="fit">선택 확대</button
+            ><button id="full">전체 보기</button>
+          </div>
+          <span id="scale"></span>
           <div id="wave">
             <canvas
               id="peaks"
@@ -244,7 +282,17 @@
             <div id="region" hidden></div>
             <div id="head"></div>
           </div>
-          <p id="hint">눌러서 이동 · 드래그해서 구간 반복</p>
+          <div id="navigation" hidden>
+            <button id="back" aria-label="앞 구간 보기">‹</button
+            ><input
+              id="pan"
+              type="range"
+              min="0"
+              step="1"
+              aria-label="파형 표시 위치"
+            /><button id="next" aria-label="뒤 구간 보기">›</button>
+          </div>
+          <p id="hint">두 손가락으로 확대 · 한 손가락으로 구간 선택</p>
           <div class="row">
             <label
               >시작 (초)<input
@@ -284,7 +332,7 @@
         <p id="status" role="status"></p>
         <p id="error" role="alert"></p>
       </footer>
-      <script type="module" src="./app.js?v=6"></script>
+      <script type="module" src="./app.js?v=7"></script>
     </main>
   </body>
 </html>
