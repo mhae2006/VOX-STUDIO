@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { compile } from './engine.mjs';
 
 const fixtures = [
+  `@init
+b=32;i=0;
+@sample
+b[i]=spl0;spl1=b[(i+7)%8];i=(i+1)%8;`,
   `slider1:0.5<0,1,0.1>Gain
 @init
 function filter(x) instance(z) local(y) (y=(z+x)*slider1;z=x;y;);
@@ -60,3 +64,5 @@ assert.equal(recursive.sample(0, 0)[0], 1);
 console.log(
   'PASS: equivalent samples, memory, FFT, budgets, recursion fallback',
 );
+const statefulWrite = compile('@sample\nb[(i+=1)]=spl0;', 48000, true);
+assert.equal(statefulWrite.accelerated, false);

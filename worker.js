@@ -1,4 +1,4 @@
-import { chain, wav } from './render.mjs?v=9';
+import { chain, wav } from './render.mjs?v=10';
 
 // Keep one chain alive across packets, including delay lines and @block state.
 let fx, rate, total, delay, position;

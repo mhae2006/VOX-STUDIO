@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=9';
+import { panel } from './gfx.mjs?v=10';
 const panels = new WeakMap();
 let snapshots = [];
 function displayMeters(frame) {
@@ -10,7 +10,7 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { compile } from './engine.mjs?v=9';
+import { compile } from './engine.mjs?v=10';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -356,7 +356,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=9', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=10', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,

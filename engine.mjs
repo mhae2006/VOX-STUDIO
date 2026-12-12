@@ -248,20 +248,23 @@ export function compile(source, rate = 48000, fast = false) {
                   ? '(' + base + '=' + y + ')'
                   : '(tmp=' + y + ',' + base + op + 'tmp)',
             };
-          // The interpreter may evaluate the index twice when assigning.
-          if (/(?:store|g[0-9]+|cost)\(|=(?!=)/.test(index.code))
-            throw Error('Stateful address requires interpreter');
           const addr = base + '+' + index.code;
           return {
             code: 'read(' + addr + ')',
-            assign: (op, y) =>
-              'store(' +
-              y +
-              ',' +
-              addr +
-              ',' +
-              ['=', '+=', '-=', '*=', '/='].indexOf(op) +
-              ')',
+            assign: (op, y) => {
+              // The interpreter may evaluate the index twice when assigning.
+              if (/(?:store|g[0-9]+|cost)\(|=(?!=)/.test(index.code))
+                throw Error('Stateful address requires interpreter');
+              return (
+                'store(' +
+                y +
+                ',' +
+                addr +
+                ',' +
+                ['=', '+=', '-=', '*=', '/='].indexOf(op) +
+                ')'
+              );
+            },
           };
         },
         binary(op, a, b) {
