@@ -7,7 +7,7 @@ self.onmessage = ({ data: { left, right, init } }) => {
     if (init) {
       rate = init.rate;
       total = init.total;
-      fx = chain(init.plugins, rate);
+      fx = chain(init.plugins, rate, true);
       delay = fx.reduce((n, e) => n + e.latency, 0);
       position = 0;
     }

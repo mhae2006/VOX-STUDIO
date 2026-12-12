@@ -1,4 +1,4 @@
-const key = 'vox-r3-stream';
+const key = 'vox-r4-compiled';
 self.addEventListener('install', (e) =>
   e.waitUntil(
     caches
