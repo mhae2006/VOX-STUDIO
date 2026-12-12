@@ -139,6 +139,73 @@
           padding-inline: 6px;
         }
       }
+      #wave {
+        height: 82px;
+        position: relative;
+        overflow: hidden;
+        background: #0c131b;
+        border-radius: 8px;
+        touch-action: none;
+        cursor: crosshair;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      #peaks {
+        width: 100%;
+        height: 100%;
+      }
+      #region,
+      #head {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        pointer-events: none;
+      }
+      #region {
+        background: #61edc132;
+        border-inline: 2px solid #78efd2;
+      }
+      #head {
+        width: 2px;
+        background: #fff;
+      }
+      #clock {
+        display: block;
+        font: 13px monospace;
+        text-align: right;
+        margin: 8px 0;
+        color: #c0d2df;
+      }
+      #selection label {
+        flex: 1;
+        min-width: 0;
+        margin: 0;
+      }
+      #selection input {
+        display: block;
+        width: 100%;
+        padding: 8px 6px;
+        border-radius: 6px;
+        background: #192631;
+        color: inherit;
+        font: 16px system-ui;
+        border: 1px solid #425466;
+      }
+      #selection .row {
+        margin-top: 10px;
+      }
+      #selection button {
+        font-size: 14px;
+        padding: 8px 12px;
+      }
+      #repeat[aria-pressed='true'] {
+        color: #78efd2;
+        background: #19443f;
+      }
+      #hint {
+        font-size: 13px;
+        margin-top: 6px;
+      }
     </style>
   </head>
   <body>
@@ -165,6 +232,41 @@
           hidden
         />
         <p id="name">선택한 파일 없음</p>
+        <div id="selection" hidden>
+          <span id="clock"></span>
+          <div id="wave">
+            <canvas
+              id="peaks"
+              width="1200"
+              height="160"
+              aria-label="원본 파형"
+            ></canvas>
+            <div id="region" hidden></div>
+            <div id="head"></div>
+          </div>
+          <p id="hint">눌러서 이동 · 드래그해서 구간 반복</p>
+          <div class="row">
+            <label
+              >시작 (초)<input
+                type="number"
+                inputmode="decimal"
+                min="0"
+                step="0.001"
+                id="from" /></label
+            ><label
+              >끝 (초)<input
+                type="number"
+                inputmode="decimal"
+                min="0"
+                step="0.001"
+                id="to"
+            /></label>
+          </div>
+          <div class="row">
+            <button id="repeat" aria-pressed="false">↻ 구간 반복</button
+            ><button id="reset">전체로 초기화</button>
+          </div>
+        </div>
       </section>
       <section>
         <div class="row">
@@ -182,7 +284,7 @@
         <p id="status" role="status"></p>
         <p id="error" role="alert"></p>
       </footer>
-      <script type="module" src="./app.js?v=5"></script>
+      <script type="module" src="./app.js?v=6"></script>
     </main>
   </body>
 </html>

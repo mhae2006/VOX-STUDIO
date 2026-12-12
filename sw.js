@@ -1,10 +1,10 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r5-packets';
+const key = 'vox-r6-loop';
 const files = [
   './',
   './index.html',
-  './app.js?v=5',
+  './app.js?v=6',
   './engine.mjs?v=5',
   './render.mjs?v=5',
   './worker.js?v=5',
@@ -35,6 +35,7 @@ self.addEventListener('activate', (event) => {
         'vox-r2-simple',
         'vox-r3-stream',
         'vox-r4-compiled',
+        'vox-r5-packets',
       ]) {
         await caches.delete(old);
       }

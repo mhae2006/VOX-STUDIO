@@ -9,60 +9,208 @@ const error = (text) => ($('error').textContent = text);
 $('open').onclick = () => $('audio').click();
 $('add').onclick = () => $('fx').click();
 
-// Store only one copy of each PCM packet. Decode a small lookahead for playback.
+const wave = $('wave'),
+  from = $('from'),
+  to = $('to'),
+  repeat = $('repeat');
+let first = 0,
+  last = 0,
+  loop = false,
+  drag = null;
 let packets = [],
+  starts = [],
+  ready = 0,
   cursor = 0,
   playing = false,
-  complete = false;
+  complete = false,
+  buffering = false;
 const scheduled = [];
-function pause(reset = false) {
-  playing = false;
-  const first = scheduled[0];
-  if (first && !reset) {
-    cursor = first.index;
-    offset = Math.min(
-      first.frames,
-      first.offset +
-        Math.max(
-          0,
-          Math.floor((context.currentTime - first.start) * source.sampleRate),
-        ),
-    );
+const seconds = (frame) => (frame / source.sampleRate).toFixed(3);
+const percent = (frame) => (100 * frame) / source.length + '%';
+function position() {
+  if (!scheduled.length) return cursor;
+  const now = context.currentTime;
+  const item = scheduled.find((s) => s.end > now);
+  if (!item) return cursor;
+  const frame =
+    item.frame +
+    Math.max(0, Math.floor((now - item.start) * source.sampleRate));
+  return loop
+    ? first + ((frame - first) % (last - first))
+    : Math.min(frame, source.length);
+}
+function updateHead() {
+  if (!source) return;
+  const frame = position();
+  $('head').style.left = percent(frame);
+  $('clock').textContent =
+    seconds(frame) + ' / ' + seconds(source.length) + '초';
+}
+function showRange(a = first, b = last, active = loop) {
+  from.value = seconds(a);
+  to.value = seconds(b);
+  $('region').style.left = percent(a);
+  $('region').style.width = percent(b - a);
+  $('region').hidden = !active;
+  repeat.setAttribute('aria-pressed', String(active));
+  repeat.textContent = active ? '↻ 반복 켜짐' : '↻ 구간 반복';
+}
+function setupWave() {
+  first = 0;
+  last = source.length;
+  loop = false;
+  drag = null;
+  $('selection').hidden = false;
+  from.max = to.max = Math.ceil(source.duration * 1000) / 1000;
+  const canvas = $('peaks'),
+    ctx = canvas.getContext('2d');
+  const channels = Array.from(
+    { length: Math.min(2, source.numberOfChannels) },
+    (_, i) => source.getChannelData(i),
+  );
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#83c9c1';
+  for (let x = 0; x < canvas.width; x += 3) {
+    const a = Math.floor((x * source.length) / canvas.width),
+      b = Math.ceil(((x + 3) * source.length) / canvas.width);
+    let peak = 0;
+    for (const ch of channels)
+      for (let j = a; j < b; j++) peak = Math.max(peak, Math.abs(ch[j]));
+    const h = Math.min(78, Math.max(1, peak * 78));
+    ctx.fillRect(x, 80 - h, 2, 2 * h);
   }
+  showRange();
+  updateHead();
+}
+function select(a, b, active, frame) {
+  const resume = playing;
+  pause();
+  first = a;
+  last = b;
+  loop = active;
+  cursor = Math.max(0, Math.min(source.length - 1, frame));
+  buffering = false;
+  showRange();
+  updateHead();
+  if (resume) {
+    playing = true;
+    play.textContent = 'Ⅱ 일시정지';
+    pump();
+  }
+}
+repeat.onclick = () => select(first, last, !loop, loop ? position() : first);
+$('reset').onclick = () => select(0, source.length, false, 0);
+function changeRange() {
+  const a = Math.round(from.valueAsNumber * source.sampleRate);
+  const b = Math.min(
+    source.length,
+    Math.round(to.valueAsNumber * source.sampleRate),
+  );
+  if (!(a >= 0 && a < b && to.valueAsNumber <= Number(to.max))) {
+    showRange();
+    $('hint').textContent =
+      '시작은 끝보다 작게, 끝은 음성 길이 이내로 입력하세요.';
+    return;
+  }
+  $('hint').textContent = hint;
+  select(a, b, true, a);
+}
+const hint = $('hint').textContent;
+from.onchange = to.onchange = changeRange;
+function frameAt(e) {
+  const rect = wave.getBoundingClientRect();
+  return Math.round(
+    source.length *
+      Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
+  );
+}
+wave.onpointerdown = (e) => {
+  if (!e.isPrimary || e.button !== 0) return;
+  wave.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, anchor: frameAt(e), x: e.clientX };
+};
+wave.onpointermove = (e) => {
+  if (drag?.id !== e.pointerId) return;
+  const a = drag.anchor,
+    b = frameAt(e);
+  showRange(Math.min(a, b), Math.max(a, b), true);
+};
+wave.onpointerup = (e) => {
+  if (drag?.id !== e.pointerId) return;
+  const { anchor: a, x } = drag,
+    b = frameAt(e);
+  drag = null;
+  if (Math.abs(e.clientX - x) < 3 || a === b)
+    select(first, last, loop && b >= first && b < last, b);
+  else select(Math.min(a, b), Math.max(a, b), true, Math.min(a, b));
+};
+wave.onlostpointercapture = (e) => {
+  if (drag?.id === e.pointerId) {
+    drag = null;
+    showRange();
+  }
+};
+
+let clockTimer;
+function pause(reset = false) {
+  cursor = reset ? (loop ? first : 0) : position();
+  playing = false;
+  clearInterval(clockTimer);
+  clockTimer = null;
   for (const item of scheduled) {
     item.node.onended = null;
     item.node.stop();
   }
   scheduled.length = 0;
-  if (reset) {
-    cursor = 0;
-    offset = 0;
-  }
   play.textContent = '▶ 재생';
+  updateHead();
 }
-let offset = 0,
-  buffering = false;
-function pump() {
-  if (!playing || context?.state !== 'running') return;
-  // If DSP falls behind, rebuild a queue instead of playing isolated packets.
-  if (buffering && !complete && packets.length - cursor < 8) return;
-  buffering = false;
-  while (cursor < packets.length && scheduled.length < 4) {
-    const pcm = packets[cursor];
-    const frames = pcm.byteLength / 6;
-    if (offset >= frames) {
-      cursor++;
-      offset = 0;
-      continue;
-    }
-    const buf = context.createBuffer(2, frames, source.sampleRate);
+// Decode selected PCM into bounded blocks. Short loops repeat inside the
+// block, avoiding one browser callback per pass.
+function fill(buf, start, end) {
+  let written = 0,
+    frame = start;
+  const channels = [buf.getChannelData(0), buf.getChannelData(1)];
+  while (written < buf.length) {
+    if (frame === end) frame = first;
+    const index = starts.findLastIndex((s) => s <= frame);
+    const pcm = packets[index];
+    const offset = frame - starts[index];
+    const n = Math.min(
+      buf.length - written,
+      pcm.byteLength / 6 - offset,
+      end - frame,
+      loop ? last - first - written : Infinity,
+    );
     for (let c = 0; c < 2; c++) {
-      const samples = buf.getChannelData(c);
-      for (let i = 0, j = c * 3; i < frames; i++, j += 6)
-        samples[i] =
+      const samples = channels[c];
+      for (let i = 0, j = offset * 6 + c * 3; i < n; i++, j += 6)
+        samples[written + i] =
           ((pcm[j] << 8) | (pcm[j + 1] << 16) | (pcm[j + 2] << 24)) /
           2147483648;
     }
+    written += n;
+    frame += n;
+    if (loop && written === last - first) {
+      for (const samples of channels)
+        for (let len = written; len < buf.length; len *= 2)
+          samples.copyWithin(len, 0, len);
+      break;
+    }
+  }
+}
+function pump() {
+  if (!playing || context?.state !== 'running') return;
+  if (!clockTimer) clockTimer = setInterval(updateHead, 60);
+  const end = loop ? last : source.length;
+  if (buffering && !complete && ready < Math.min(end, cursor + 8 * 24576))
+    return;
+  buffering = false;
+  while (cursor < ready && scheduled.length < 4) {
+    const count =
+      loop && ready >= last ? 24576 : Math.min(24576, ready - cursor);
+    const buf = context.createBuffer(2, count, source.sampleRate);
+    fill(buf, cursor, end);
     const node = context.createBufferSource();
     node.buffer = buf;
     node.connect(context.destination);
@@ -72,26 +220,26 @@ function pump() {
     );
     const item = {
       node,
-      index: cursor++,
-      frames,
+      frame: cursor,
       start,
-      offset,
-      end: start + (frames - offset) / source.sampleRate,
+      end: start + count / source.sampleRate,
     };
     scheduled.push(item);
+    cursor = loop
+      ? first + ((cursor - first + count) % (last - first))
+      : cursor + count;
     node.onended = () => {
       const i = scheduled.indexOf(item);
       if (i < 0) return;
       scheduled.splice(i, 1);
       pump();
     };
-    node.start(start, offset / source.sampleRate);
-    offset = 0;
+    node.start(start);
   }
   if (!scheduled.length && complete) pause(true);
   else if (!scheduled.length && cursor > 0) {
     buffering = true;
-    status('FX 처리 대기 중 · 소리가 준비되면 이어서 재생합니다');
+    status('선택한 위치까지 FX 처리 중…');
   }
 }
 play.onclick = async () => {
@@ -113,6 +261,8 @@ function invalidate() {
   job = null;
   pause(true);
   packets = [];
+  starts = [];
+  ready = 0;
   buffering = false;
   complete = false;
   play.disabled = true;
@@ -171,7 +321,11 @@ function render(delay = 0) {
           view.setUint32(4, 36 + total * 6, true);
           view.setUint32(40, total * 6, true);
         }
-        if (out.byteLength > 44) packets.push(new Uint8Array(out, 44));
+        if (out.byteLength > 44) {
+          starts.push(ready);
+          ready += (out.byteLength - 44) / 6;
+          packets.push(new Uint8Array(out, 44));
+        }
         if (packets.length) {
           play.disabled = false;
           if (!last)
@@ -208,6 +362,9 @@ $('audio').onchange = async (e) => {
   if (!file) return;
   e.target.value = '';
   $('open').disabled = true;
+  $('selection').hidden = true;
+  loop = false;
+  drag = null;
   source = null;
   invalidate();
   error('');
@@ -218,6 +375,7 @@ $('audio').onchange = async (e) => {
     const buffer = await decoder.decodeAudioData(await file.arrayBuffer());
     if (buffer.duration > 300) throw Error('5분 이하의 파일을 선택하세요.');
     source = buffer;
+    setupWave();
     save.download = file.name.replace(/\.[^.]+$/, '') + '-VOX.wav';
     render();
   } catch (e) {
