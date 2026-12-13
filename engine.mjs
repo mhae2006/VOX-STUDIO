@@ -65,6 +65,34 @@ export function compile(source, rate = 48000, fast = false) {
   // @serialize runs on project save/restore, never during offline rendering.
   // Leave its host-only file_* calls out of both DSP execution paths.
   const hasSerialize = Object.hasOwn(sections, 'serialize');
+  // Only recognize the stereo NR layout. Never execute file operations.
+  const fields = [
+    'profilelocked',
+    'leftnr.frames',
+    'rightnr.frames',
+    'leftnr.autoframes',
+    'rightnr.autoframes',
+    'profilesrate',
+  ];
+  const banks = ['nl', 'nnr'];
+  const layout = [
+    ...fields.map((k) => 'file_var(0,' + k + ');'),
+    ...banks.map((k) => 'file_mem(0,' + k + ',n);'),
+  ].join('');
+  const supportsNoise =
+    hasSerialize &&
+    sections.serialize.toLowerCase().replace(/\s/g, '') === layout &&
+    /^slider4:.*learn noise/im.test(source);
+  function checkBanks() {
+    if (
+      !supportsNoise ||
+      env.n !== 2048 ||
+      banks.some(
+        (k) => !Number.isInteger(env[k]) || env[k] < 0 || env[k] > 129024,
+      )
+    )
+      throw Error('지원하지 않는 노이즈 프로필');
+  }
   delete sections.serialize;
   if (!sections.sample) throw Error('@sample required');
   for (const k of Object.keys(sections))
@@ -872,6 +900,35 @@ export function compile(source, rate = 48000, fast = false) {
     },
     sliders,
     hasSerialize,
+    supportsNoise,
+    captureProfile() {
+      checkBanks();
+      if (!env.profilelocked || Math.max(get(fields[1]), get(fields[2])) < 8)
+        throw Error(
+          '배경 소음이 들리는 구간을 선택하세요. 무음은 학습할 수 없습니다.',
+        );
+      const profile = Object.fromEntries(fields.map((k) => [k, get(k)]));
+      for (const k of banks)
+        profile[k] = Float64Array.from({ length: env.n }, (_, i) =>
+          mem.get(env[k] + i),
+        );
+      return profile;
+    },
+    restoreProfile(profile) {
+      checkBanks();
+      if (
+        profile.profilesrate !== rate ||
+        fields.some((k) => !Number.isFinite(profile[k])) ||
+        banks.some(
+          (k) =>
+            profile[k]?.length !== env.n || !profile[k].every(Number.isFinite),
+        )
+      )
+        throw Error('잘못된 노이즈 프로필');
+      for (const k of fields) env[k] = profile[k];
+      for (const k of banks)
+        profile[k].forEach((v, i) => mem.set(env[k] + i, v));
+    },
     accelerated: !!compiled,
     execution: compiled ? (compiled.slow ? 'mixed' : 'fast') : 'interpreter',
     processBlock(left, right, n) {

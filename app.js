@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=13';
+import { panel } from './gfx.mjs?v=14';
 const panels = new WeakMap();
 let snapshots = [];
 function displayMeters(frame) {
@@ -10,7 +10,7 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { compile } from './engine.mjs?v=13';
+import { compile } from './engine.mjs?v=14';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -345,7 +345,64 @@ function invalidate() {
   if (url) URL.revokeObjectURL(url);
   url = null;
 }
+let training;
+function endTraining() {
+  if (!training) return;
+  training.worker.terminate();
+  training.plugin.values.slider4 = 0;
+  training = null;
+}
+function train(plugin) {
+  plugin.values.slider4 = 0;
+  error('');
+  if (!source || (first === 0 && last === source.length && !loop)) {
+    error('먼저 파형에서 목소리 없이 배경 소음만 들리는 구간을 선택하세요.');
+    draw();
+    return;
+  }
+  const rate = source.sampleRate;
+  const range =
+    (first / rate).toFixed(3) + ' – ' + (last / rate).toFixed(3) + '초';
+  function finish({ profile, error: reason }) {
+    endTraining();
+    if (profile) {
+      plugin.profile = profile;
+      plugin.learnedRange = range;
+      plugin.values.slider3 = 1;
+    } else error(reason);
+    draw();
+    render();
+  }
+  invalidate();
+  try {
+    const worker = new Worker('./learn.mjs?v=14', { type: 'module' });
+    training = { worker, plugin };
+    plugin.values.slider4 = 1;
+    status(range + ' · 원음 학습 중…');
+    draw();
+    worker.onmessage = ({ data }) => {
+      if (training?.worker === worker) finish(data);
+    };
+    worker.onerror = () => {
+      if (training?.worker === worker)
+        finish({ error: '학습 엔진을 불러올 수 없습니다.' });
+    };
+    const left = source.getChannelData(0).slice(first, last);
+    const right =
+      source.numberOfChannels > 1
+        ? source.getChannelData(1).slice(first, last)
+        : left;
+    worker.postMessage(
+      { src: plugin.src, values: plugin.values, rate, left, right },
+      left === right ? [left.buffer] : [left.buffer, right.buffer],
+    );
+  } catch (e) {
+    finish({ error: e.message });
+  }
+}
+
 function render(delay = 0) {
+  if (training) return;
   const resume = playing;
   invalidate();
   if (!source) return;
@@ -357,7 +414,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=13', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=14', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,
@@ -459,6 +516,12 @@ $('audio').onchange = async (e) => {
   loop = false;
   drag = null;
   overview = null;
+  endTraining();
+  for (const p of plugins) {
+    delete p.profile;
+    delete p.learnedRange;
+  }
+  draw();
   source = null;
   invalidate();
   error('');
@@ -488,12 +551,13 @@ $('fx').onchange = async (e) => {
   for (const file of files) {
     try {
       const src = await file.text();
-      const { sliders, hasSerialize } = compile(src, 48000);
+      const { sliders, hasSerialize, supportsNoise } = compile(src, 48000);
       added.push({
         src,
         name: file.name,
         sliders,
         hasSerialize,
+        supportsNoise,
         values: Object.fromEntries(sliders.map((s) => [s.key, s.value])),
         off: false,
       });
@@ -534,7 +598,38 @@ function draw() {
     };
     row.append(title, toggle, remove);
     card.append(row);
-    if (plugin.hasSerialize) {
+    if (plugin.supportsNoise) {
+      const note = document.createElement('p'),
+        learn = document.createElement('button'),
+        clear = document.createElement('button'),
+        actions = document.createElement('div');
+      actions.className = 'row';
+      note.textContent = plugin.profile
+        ? '학습 완료 · ' +
+          plugin.learnedRange +
+          (plugin.values.slider3 ? ' · HQ' : ' · Live에서는 적용 안 됨')
+        : '소음만 선택하면 원음으로 학습 후 HQ로 자동 적용됩니다.';
+      learn.textContent =
+        training?.plugin === plugin ? '학습 취소' : '선택 구간 학습';
+      learn.disabled = plugin.off || (!!training && training.plugin !== plugin);
+      learn.onclick = () => {
+        if (training) {
+          endTraining();
+          draw();
+          render();
+        } else train(plugin);
+      };
+      clear.textContent = '학습 초기화';
+      clear.disabled = !plugin.profile || !!training;
+      clear.onclick = () => {
+        delete plugin.profile;
+        delete plugin.learnedRange;
+        draw();
+        render();
+      };
+      actions.append(learn, clear);
+      card.append(note, actions);
+    } else if (plugin.hasSerialize) {
       const note = document.createElement('small');
       note.textContent = '플러그인 내부 상태는 저장하거나 복원하지 않습니다.';
       card.append(note);
@@ -544,7 +639,25 @@ function draw() {
     summary.textContent = '슬라이더 조절';
     controls.append(summary);
     const inputs = new Map();
+    let mode = plugin.values.slider3;
     function syncValues() {
+      if (plugin.supportsNoise) {
+        if (training?.plugin === plugin && !plugin.values.slider4) {
+          endTraining();
+          draw();
+          render();
+          return;
+        }
+        if (!training && plugin.values.slider4) {
+          train(plugin);
+          return;
+        }
+        if (mode !== plugin.values.slider3) {
+          draw();
+          render();
+          return;
+        }
+      }
       for (const [key, { range, value }] of inputs) {
         range.value = plugin.values[key];
         value.textContent = plugin.values[key];
@@ -585,8 +698,8 @@ function draw() {
       range.oninput = () => {
         value.textContent = range.value;
         plugin.values[s.key] = range.valueAsNumber;
+        syncValues();
         view?.redraw();
-        render(250);
       };
       label.append(value, range);
       inputs.set(s.key, { range, value });
@@ -607,6 +720,11 @@ function draw() {
       render();
     };
     sync();
+    if (training) {
+      toggle.disabled = remove.disabled = true;
+      controls.inert = true;
+      if (view && training.plugin !== plugin) view.canvas.inert = true;
+    }
     root.append(card);
   });
 }

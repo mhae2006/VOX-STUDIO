@@ -1,10 +1,14 @@
-import { compile } from './engine.mjs?v=13';
+import { compile } from './engine.mjs?v=14';
 export function chain(spec, rate, fast = false) {
   return spec
     .filter((f) => !f.off)
     .map((f) => {
       let e = compile(f.src, rate, fast);
       for (let k in f.values) e.set(k, f.values[k]);
+      if (e.supportsNoise) {
+        e.set('slider4', 0);
+        if (f.profile) e.restoreProfile(f.profile);
+      }
       if (
         !Number.isInteger(e.latency) ||
         e.latency < 0 ||
