@@ -101,6 +101,7 @@ function position() {
 }
 function updateHead() {
   if (!source) return;
+  captureTraining();
   const frame = position();
   displayMeters(frame);
   $('head').style.left = percent(frame);
@@ -236,6 +237,7 @@ wave.onpointercancel = wave.onlostpointercapture = (e) => {
 
 let clockTimer;
 function pause(reset = false) {
+  captureTraining();
   cursor = reset ? (loop ? first : 0) : position();
   playing = false;
   clearInterval(clockTimer);
@@ -276,6 +278,7 @@ function pump() {
     const item = {
       node,
       frame: cursor,
+      count, loop, first, last,
       start,
       end: start + count / source.sampleRate,
     };
@@ -286,6 +289,7 @@ function pump() {
     node.onended = () => {
       const i = scheduled.indexOf(item);
       if (i < 0) return;
+      captureTraining();
       scheduled.splice(i, 1);
       pump();
     };
@@ -354,66 +358,73 @@ function endTraining() {
   training.plugin.values.slider4 = 0;
   training = null;
 }
+// Feed only source frames whose scheduled playback time has elapsed.
+// Seeking or pausing does not accidentally learn the skipped audio.
+function captureTraining() {
+  const t = training;
+  if (!t || t.stopping || !source || !context || context.state !== 'running') return;
+  const rate = source.sampleRate, now = context.currentTime;
+  const a = source.getChannelData(0);
+  const b = source.numberOfChannels > 1 ? source.getChannelData(1) : a;
+  for (const item of scheduled) {
+    const start = Math.min(item.count, Math.max(0, Math.floor((t.started - item.start) * rate)));
+    const from = Math.max(start, t.offsets.get(item) || 0);
+    const until = Math.min(item.count, Math.max(0, Math.floor((now - item.start) * rate)));
+    if (until <= from) continue;
+    const l = new Float32Array(until-from), r = new Float32Array(until-from);
+    for (let j=from;j<until;j++) {
+      let k=item.frame+j;
+      if (item.loop) k=item.first+((k-item.first)%(item.last-item.first));
+      l[j-from]=a[k]||0; r[j-from]=b[k]||0;
+    }
+    t.offsets.set(item,until);
+    t.samples += l.length;
+    t.worker.postMessage({type:'audio',left:l,right:r},[l.buffer,r.buffer]);
+  }
+}
+function stopTraining() {
+  if (!training || training.stopping) return;
+  captureTraining();
+  training.stopping = true;
+  status('학습 데이터 확정 중…');
+  training.worker.postMessage({type:'stop'});
+}
 function train(plugin) {
   plugin.values.slider4 = 0;
   error('');
-  if (!source || (first === 0 && last === source.length && !loop)) {
-    error('먼저 파형에서 목소리 없이 배경 소음만 들리는 구간을 선택하세요.');
-    draw();
-    return;
-  }
-  const rate = source.sampleRate;
-  const range =
-    (first / rate).toFixed(3) + ' – ' + (last / rate).toFixed(3) + '초';
-  function finish({ profile, error: reason }) {
-    endTraining();
-    if (profile) {
-      plugin.profile = profile;
-      plugin.learnedRange = range;
-      if (!plugin.liveNoise) plugin.values.slider3 = 1;
-    } else error(reason);
-    draw();
-    render();
-  }
-  invalidate();
+  if (!source) { error('먼저 음성 파일을 불러오세요.'); draw(); return; }
+  const rate=source.sampleRate;
   try {
-    const worker = new Worker('./learn.mjs?v=18', { type: 'module' });
-    training = { worker, plugin };
-    plugin.values.slider4 = 1;
-    status(range + ' · 원음 학습 중…');
+    const worker=new Worker('./learn-session.mjs?v=19',{type:'module'});
+    training={worker,plugin,started:context?.currentTime||0,offsets:new WeakMap(),samples:0,stopping:false};
+    plugin.values.slider4=1;
+    const finish=({profile,error:reason})=>{
+      if(training?.worker!==worker)return;
+      const seconds=(training.samples/rate).toFixed(2);
+      const resume=playing;
+      endTraining();
+      if(profile){
+        plugin.profile=profile;
+        plugin.learnedRange='재생 '+seconds+'초';
+        if(!plugin.liveNoise)plugin.values.slider3=1;
+      }else error(reason||'학습 실패 · 기존 프로파일 유지');
+      draw();
+      if(profile)render();
+      else if(resume)pump();
+    };
+    worker.onmessage=({data})=>{
+      if(training?.worker!==worker)return;
+      if(data.progress){
+        const {accepted,required,wait}=data.progress;
+        status('학습 중 · 유효 소음 '+accepted+' / '+required+' 프레임 · STOP으로 완료');
+        panels.get(plugin)?.meters({learning:1,learnwait:wait,'leftnr.candidateframes':accepted,'rightnr.candidateframes':accepted});
+      }else finish(data);
+    };
+    worker.onerror=()=>finish({error:'학습 엔진 오류 · 기존 프로파일 유지'});
+    worker.postMessage({type:'start',src:plugin.src,values:plugin.values,rate});
+    status('LEARN 시작 · 재생한 구간만 학습 · STOP으로 완료');
     draw();
-    worker.onmessage = ({ data }) => {
-      if (training?.worker !== worker) return;
-      if (data.progress) {
-        const { accepted, required, wait } = data.progress;
-        status(
-          range + ' · 유효 소음 ' + accepted + ' / ' + required + ' 프레임',
-        );
-        panels.get(plugin)?.meters({
-          learnwait: wait,
-          'leftnr.candidateframes': accepted,
-          'rightnr.candidateframes': accepted,
-        });
-        return;
-      }
-      finish(data);
-    };
-    worker.onerror = () => {
-      if (training?.worker === worker)
-        finish({ error: '학습 엔진을 불러올 수 없습니다.' });
-    };
-    const left = source.getChannelData(0).slice(first, last);
-    const right =
-      source.numberOfChannels > 1
-        ? source.getChannelData(1).slice(first, last)
-        : left;
-    worker.postMessage(
-      { src: plugin.src, values: plugin.values, rate, left, right },
-      left === right ? [left.buffer] : [left.buffer, right.buffer],
-    );
-  } catch (e) {
-    finish({ error: e.message });
-  }
+  }catch(e){endTraining();error(e.message);draw();}
 }
 
 $('bits').onchange = () => render();
@@ -666,7 +677,7 @@ function draw() {
                 : plugin.liveNoise
                   ? ' · Live'
                   : ' · Live에서는 적용 안 됨')
-            : '소음 구간을 선택하고 플러그인의 LEARN NR을 누르세요.';
+            : 'LEARN NR을 누르고 재생하세요. STOP LEARN으로 학습을 확정합니다.';
       card.append(note);
       if (plugin.profile) {
         const clear = document.createElement('button');
@@ -694,9 +705,7 @@ function draw() {
     function syncValues() {
       if (plugin.supportsNoise) {
         if (training?.plugin === plugin && !plugin.values.slider4) {
-          endTraining();
-          draw();
-          render();
+          stopTraining();
           return;
         }
         if (training?.plugin === plugin && mode !== plugin.values.slider3) {
