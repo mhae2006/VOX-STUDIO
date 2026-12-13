@@ -277,7 +277,10 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
         Math.max(dst, src) + n > 8388608
       )
         throw Error('Memory bounds');
-      if (dst > src && dst < src + n) {
+      if (low && Math.max(dst, src) + n <= low.length) {
+        if ((budget -= n) < 0) throw Error('DSP operation limit');
+        low.copyWithin(dst, src, src + n);
+      } else if (dst > src && dst < src + n) {
         for (let i = n - 1; i >= 0; i--) {
           tick();
           mem.set(dst + i, mem.get(src + i) ?? 0);
@@ -757,6 +760,8 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
       }
       return f;
     }
+    // WDL eel2.y separates subtraction from addition and division from
+    // multiplication. Powers associate to the left.
     const prec = {
       '=': 1,
       '+=': 1,
@@ -768,23 +773,23 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
       '&&': 3,
       '|': 6,
       '~': 6,
-      '<<': 9,
-      '>>': 9,
+      '<<': 11,
+      '>>': 11,
       '&': 6,
       '==': 5,
       '!=': 5,
       '===': 5,
       '!==': 5,
-      '<': 6,
-      '>': 6,
-      '<=': 6,
-      '>=': 6,
+      '<': 5,
+      '>': 5,
+      '<=': 5,
+      '>=': 5,
       '+': 7,
-      '-': 7,
-      '*': 8,
-      '/': 8,
-      '%': 9,
-      '^': 10,
+      '-': 8,
+      '*': 9,
+      '/': 10,
+      '%': 11,
+      '^': 12,
     };
     function expr(n) {
       let a = atom();
@@ -802,7 +807,7 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
           a = () => (truth(c()) ? y() : z());
           continue;
         }
-        let b = expr(k + (k === 1 || op === '^' ? 0 : 1));
+        let b = expr(k + (k === 1 ? 0 : 1));
         if (emit) {
           a = emit.binary(op, c, b);
           continue;
@@ -1010,7 +1015,7 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
         Math.max(get(fields[1]), get(fields[2])) < minFrames
       )
         throw Error(
-          '배경 소음이 들리는 구간을 선택하세요. 무음은 학습할 수 없습니다.',
+          '플러그인이 유효한 소음 프레임을 충분히 받지 못했습니다. 무음과 말소리를 피하고 더 길게 재생해 주세요.',
         );
       const profile = Object.fromEntries(fields.map((k) => [k, get(k)]));
       for (const k of banks)

@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=18';
+import { panel } from './gfx.mjs?v=19';
 const panels = new WeakMap();
 let snapshots = [];
 function packetAt(frame) {
@@ -20,8 +20,8 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { wavRate, fill, readWav } from './pcm.mjs?v=18';
-import { compile } from './engine.mjs?v=18';
+import { wavRate, fill, readWav, copyOriginal } from './pcm.mjs?v=19';
+import { compile } from './engine.mjs?v=19';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -102,7 +102,10 @@ function position() {
 function updateHead() {
   if (!source) return;
   const frame = position();
-  displayMeters(frame);
+  if (training) {
+    collectPlayed();
+    describeTake();
+  } else displayMeters(frame);
   $('head').style.left = percent(frame);
   $('clock').textContent =
     seconds(frame) + ' / ' + seconds(source.length) + '초';
@@ -112,7 +115,8 @@ function showRange(a = first, b = last, active = loop) {
   to.value = seconds(b);
   $('region').style.left = percent(a);
   $('region').style.width = (100 * (b - a)) / span + '%';
-  $('region').hidden = !active || b <= left || a >= left + span;
+  $('region').hidden =
+    (!active && !training?.bound) || b <= left || a >= left + span;
   $('fit').disabled = first === 0 && last === source.length;
   repeat.setAttribute('aria-pressed', String(active));
   repeat.textContent = active ? '↻ 반복 켜짐' : '↻ 구간 반복';
@@ -159,12 +163,14 @@ function drawWave() {
     ctx.fillRect(x, 80 - h, 2, 2 * h);
   }
 }
-function select(a, b, active, frame) {
+function select(a, b, active, frame, explicit = false) {
+  if (training?.stopping) return;
   const resume = playing;
   pause();
   first = a;
   last = b;
-  loop = active;
+  if (training) training.bound = active;
+  loop = active && (!training || explicit);
   cursor = Math.max(0, Math.min(source.length - 1, frame));
   buffering = false;
   showRange();
@@ -175,7 +181,8 @@ function select(a, b, active, frame) {
     pump();
   }
 }
-repeat.onclick = () => select(first, last, !loop, loop ? position() : first);
+repeat.onclick = () =>
+  select(first, last, !loop, loop ? position() : first, true);
 $('reset').onclick = () => {
   select(0, source.length, false, 0);
   setView(source.length, 0);
@@ -227,7 +234,13 @@ wave.onpointerup = (e) => {
     b = frameAt(e);
   drag = null;
   if (Math.abs(e.clientX - x) < 3 || a === b)
-    select(first, last, loop && b >= first && b < last, b);
+    select(
+      first,
+      last,
+      (loop || training?.bound) && b >= first && b < last,
+      b,
+      loop,
+    );
   else select(Math.min(a, b), Math.max(a, b), true, Math.min(a, b));
 };
 wave.onpointercancel = wave.onlostpointercapture = (e) => {
@@ -236,7 +249,8 @@ wave.onpointercancel = wave.onlostpointercapture = (e) => {
 
 let clockTimer;
 function pause(reset = false) {
-  cursor = reset ? (loop ? first : 0) : position();
+  collectPlayed();
+  cursor = reset ? (loop || training?.bound ? first : 0) : position();
   playing = false;
   clearInterval(clockTimer);
   clockTimer = null;
@@ -253,7 +267,17 @@ function pause(reset = false) {
 function pump() {
   if (!playing || context?.state !== 'running') return;
   if (!clockTimer) clockTimer = setInterval(updateHead, 60);
-  const end = loop ? last : source.length;
+  const end = loop || training?.bound ? last : source.length;
+  // Build a reserve before scheduling processed audio. Original learning
+  // playback and fully buffered loop regions never wait for offline DSP.
+  if (
+    !scheduled.length &&
+    !complete &&
+    ready < Math.min(end, cursor + source.sampleRate * 0.75)
+  ) {
+    status('재생 버퍼 준비 중…');
+    return;
+  }
   if (
     buffering &&
     !complete &&
@@ -261,21 +285,39 @@ function pump() {
   )
     return;
   buffering = false;
-  while (cursor < ready && scheduled.length < 4) {
+  while (cursor < Math.min(ready, end) && scheduled.length < 4) {
     const count =
-      loop && ready >= last ? 24576 : Math.min(24576, ready - cursor);
+      loop && ready >= last
+        ? 24576
+        : Math.min(24576, ready - cursor, end - cursor);
     const buf = context.createBuffer(2, count, source.sampleRate);
-    fill(buf, cursor, end, { loop, first, last, packetAt, packets, starts });
+    if (training)
+      copyOriginal(
+        [buf.getChannelData(0), buf.getChannelData(1)],
+        source,
+        cursor,
+        loop ? first : 0,
+        end,
+      );
+    else
+      fill(buf, cursor, end, { loop, first, last, packetAt, packets, starts });
     const node = context.createBufferSource();
     node.buffer = buf;
     node.connect(context.destination);
-    const start = Math.max(
-      context.currentTime + 0.01,
-      scheduled[scheduled.length - 1]?.end ?? 0,
-    );
+    const previous = scheduled[scheduled.length - 1];
+    // Keep adjacent buffers on one timeline, including callbacks that
+    // arrive in the last 10 ms of a playing buffer.
+    const start =
+      previous && previous.end >= context.currentTime
+        ? previous.end
+        : context.currentTime + 0.015;
     const item = {
       node,
       frame: cursor,
+      first: loop ? first : 0,
+      limit: end,
+      count,
+      sent: 0,
       start,
       end: start + count / source.sampleRate,
     };
@@ -286,6 +328,7 @@ function pump() {
     node.onended = () => {
       const i = scheduled.indexOf(item);
       if (i < 0) return;
+      collectPlayed(item.end);
       scheduled.splice(i, 1);
       pump();
     };
@@ -351,71 +394,199 @@ let training;
 function endTraining() {
   if (!training) return;
   training.worker.terminate();
+  clearTimeout(training.timeout);
   training.plugin.values.slider4 = 0;
   training = null;
+  $('add').disabled = false;
+  $('bits').disabled = false;
+}
+function describeTake() {
+  const t = training;
+  if (!t) return;
+  const p = t.progress;
+  const label = t.stopping
+    ? '학습 확정 중'
+    : playing
+      ? '원음 학습 중'
+      : '학습 일시정지';
+  status(
+    label +
+      ' · 재생 ' +
+      seconds(t.played) +
+      '초 · 분석 ' +
+      seconds(p?.frames ?? 0) +
+      '초' +
+      (p ? ' · 유효 ' + p.accepted + ' / ' + p.required + ' 프레임' : ''),
+  );
+}
+// Queue source offsets rather than copies. At most one audio message is
+// in flight. Played ranges are immutable across seeks and loop changes.
+function dispatchTake() {
+  const t = training;
+  if (!t || t.busy) return;
+  const span = t.queue[0];
+  if (!span && !t.stopping) return;
+  t.busy = true;
+  t.watch();
+  if (!span) {
+    t.worker.postMessage({ type: 'stop' });
+    return;
+  }
+  const n = Math.min(span.count, 8192);
+  const left = new Float32Array(n),
+    right = source.numberOfChannels === 1 ? left : new Float32Array(n);
+  copyOriginal([left, right], source, span.start, span.first, span.end);
+  span.count -= n;
+  if (!span.count) t.queue.shift();
+  else
+    span.start =
+      span.first + ((span.start - span.first + n) % (span.end - span.first));
+  t.worker.postMessage(
+    { type: 'audio', left, right },
+    left === right ? [left.buffer] : [left.buffer, right.buffer],
+  );
+}
+function collectPlayed(through = 0) {
+  const t = training;
+  if (!t || t.stopping || !context) return;
+  for (const item of scheduled) {
+    const played = Math.min(
+      item.count,
+      Math.max(
+        0,
+        Math.floor(
+          (Math.max(through, context.currentTime) - item.start) *
+            source.sampleRate +
+            1e-6,
+        ),
+      ),
+    );
+    if (played <= item.sent) continue;
+    const start =
+      item.first +
+      ((item.frame - item.first + item.sent) % (item.limit - item.first));
+    const count = played - item.sent;
+    const prev = t.queue[t.queue.length - 1];
+    if (
+      prev &&
+      prev.first === item.first &&
+      prev.end === item.limit &&
+      prev.first +
+        ((prev.start - prev.first + prev.count) % (prev.end - prev.first)) ===
+        start
+    )
+      prev.count += count;
+    else t.queue.push({ start, count, first: item.first, end: item.limit });
+    item.sent = played;
+    t.played += count;
+  }
+  dispatchTake();
+}
+function stopLearning() {
+  const t = training;
+  if (!t || t.stopping) return;
+  pause();
+  t.stopping = true;
+  play.disabled = true;
+  panels.get(t.plugin).canvas.inert = true;
+  describeTake();
+  dispatchTake();
 }
 function train(plugin) {
   plugin.values.slider4 = 0;
   error('');
-  if (!source || (first === 0 && last === source.length && !loop)) {
-    error('먼저 파형에서 목소리 없이 배경 소음만 들리는 구간을 선택하세요.');
+  if (!source) {
+    error('먼저 음성을 불러오세요.');
     draw();
     return;
   }
+  const start = position();
+  invalidate();
+  cursor = start >= source.length ? 0 : start;
   const rate = source.sampleRate;
-  const range =
-    (first / rate).toFixed(3) + ' – ' + (last / rate).toFixed(3) + '초';
-  function finish({ profile, error: reason }) {
+  // Range selection normally enables looping. Learning starts with one
+  // pass. Only an explicit repeat tap during this take can repeat audio.
+  const bound = loop && cursor >= first && cursor < last;
+  loop = false;
+  showRange();
+  let t;
+  function finish(profile, reason) {
+    if (t !== training) return;
+    if (t) {
+      t.stopping = true;
+      pause();
+    }
     endTraining();
     if (profile) {
       plugin.profile = profile;
-      plugin.learnedRange = range;
+      plugin.learnedRange = seconds(t.played) + '초';
       if (!plugin.liveNoise) plugin.values.slider3 = 1;
-    } else error(reason);
+    } else
+      error(
+        '학습 실패 · ' +
+          reason +
+          (plugin.profile ? ' 기존 프로필을 유지합니다.' : ''),
+      );
     draw();
     render();
   }
-  invalidate();
   try {
-    const worker = new Worker('./learn.mjs?v=18', { type: 'module' });
-    training = { worker, plugin };
-    plugin.values.slider4 = 1;
-    status(range + ' · 원음 학습 중…');
-    draw();
-    worker.onmessage = ({ data }) => {
-      if (training?.worker !== worker) return;
-      if (data.progress) {
-        const { accepted, required, wait } = data.progress;
-        status(
-          range + ' · 유효 소음 ' + accepted + ' / ' + required + ' 프레임',
+    const worker = new Worker('./learn.mjs?v=19', { type: 'module' });
+    t = training = {
+      worker,
+      plugin,
+      queue: [],
+      busy: true,
+      stopping: false,
+      played: 0,
+      bound,
+      watch() {
+        clearTimeout(t.timeout);
+        t.timeout = setTimeout(
+          () => finish(null, '분석 응답 시간 초과'),
+          60000,
         );
-        panels.get(plugin)?.meters({
-          learnwait: wait,
-          'leftnr.candidateframes': accepted,
-          'rightnr.candidateframes': accepted,
-        });
-        return;
-      }
-      finish(data);
+      },
     };
-    worker.onerror = () => {
-      if (training?.worker === worker)
-        finish({ error: '학습 엔진을 불러올 수 없습니다.' });
+    plugin.values.slider4 = 1;
+    $('add').disabled = true;
+    $('bits').disabled = true;
+    ready = source.length;
+    complete = true;
+    play.disabled = false;
+    worker.onmessage = ({ data }) => {
+      if (training !== t) return;
+      clearTimeout(t.timeout);
+      if (data.type === 'error') return finish(null, data.error);
+      if (data.type === 'done' && t.stopping) return finish(data.profile);
+      if (data.type === 'progress') {
+        t.progress = data;
+        panels.get(plugin)?.meters(data.meters);
+      } else if (data.type !== 'ready')
+        return finish(null, '학습 엔진을 새로고침하세요.');
+      t.busy = false;
+      describeTake();
+      dispatchTake();
     };
-    const left = source.getChannelData(0).slice(first, last);
-    const right =
-      source.numberOfChannels > 1
-        ? source.getChannelData(1).slice(first, last)
-        : left;
-    worker.postMessage(
-      { src: plugin.src, values: plugin.values, rate, left, right },
-      left === right ? [left.buffer] : [left.buffer, right.buffer],
-    );
+    worker.onmessageerror = worker.onerror = () =>
+      finish(null, '학습 엔진을 실행할 수 없습니다.');
+    t.watch();
+    worker.postMessage({
+      type: 'start',
+      src: plugin.src,
+      values: plugin.values,
+      rate,
+    });
+    draw();
+    play.onclick();
   } catch (e) {
-    finish({ error: e.message });
+    if (!t) {
+      error(e.message);
+      draw();
+      render();
+    } else finish(null, e.message);
   }
 }
-
 $('bits').onchange = () => render();
 function render(delay = 0) {
   if (training) return;
@@ -430,7 +601,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=18', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=19', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       const bits = Number($('bits').value),
@@ -459,6 +630,7 @@ function render(delay = 0) {
         status('렌더링 실패 · ' + message);
       }
       worker.onerror = (e) => fail(e.message || '처리 오류');
+      worker.onmessageerror = () => fail('렌더링 데이터를 읽을 수 없습니다.');
       worker.onmessage = ({
         data: { out, last, error, protocol, meters, modes, overflow },
       }) => {
@@ -501,6 +673,10 @@ function render(delay = 0) {
             bits === 32 ? new Float32Array(out, 44) : new Uint8Array(out, 44),
           );
         }
+        if (overload && bits === 24)
+          return fail(
+            '24비트 범위를 초과했습니다. 32비트 Float를 선택하거나 FX 출력을 낮춰 주세요.',
+          );
         if (last && ready !== total) return fail('WAV 길이가 원본과 다릅니다.');
         if (packets.length) {
           play.disabled = false;
@@ -524,9 +700,7 @@ function render(delay = 0) {
         save.setAttribute('aria-disabled', 'false');
         status(
           overload
-            ? bits === 32
-              ? '피크 초과 · WAV에는 보존되지만 재생 시 소리가 깨질 수 있습니다.'
-              : '피크 초과 · 32비트 Float로 바꾸거나 FX 출력을 낮춰 주세요.'
+            ? '피크 초과 · WAV에는 보존되지만 재생 시 소리가 깨질 수 있습니다.'
             : plugins.some((p) => !p.off)
               ? 'FX 적용 완료'
               : '원본 재생 준비 완료',
@@ -657,7 +831,7 @@ function draw() {
       const note = document.createElement('p');
       note.textContent =
         training?.plugin === plugin
-          ? '노이즈 학습 중'
+          ? '원음 재생 · STOP LEARN으로 확정'
           : plugin.profile
             ? '학습 완료 · ' +
               plugin.learnedRange +
@@ -666,7 +840,7 @@ function draw() {
                 : plugin.liveNoise
                   ? ' · Live'
                   : ' · Live에서는 적용 안 됨')
-            : '소음 구간을 선택하고 플러그인의 LEARN NR을 누르세요.';
+            : 'LEARN NR로 원음 학습을 시작하고 STOP LEARN으로 확정하세요.';
       card.append(note);
       if (plugin.profile) {
         const clear = document.createElement('button');
@@ -690,13 +864,11 @@ function draw() {
     summary.textContent = '슬라이더 조절';
     controls.append(summary);
     const inputs = new Map();
-    let mode = plugin.values.slider3;
+    const mode = plugin.values.slider3;
     function syncValues() {
       if (plugin.supportsNoise) {
         if (training?.plugin === plugin && !plugin.values.slider4) {
-          endTraining();
-          draw();
-          render();
+          stopLearning();
           return;
         }
         if (training?.plugin === plugin && mode !== plugin.values.slider3) {

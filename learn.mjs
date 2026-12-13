@@ -1,65 +1,70 @@
-import { compile } from './engine.mjs?v=18';
-export function learn({ src, values, left, right, rate }, report = () => {}) {
-  const fx = compile(src, rate, true, { ...values, slider4: 0 });
-  if (!fx.supportsNoise || !left.length || left.length !== right.length)
-    throw Error('학습 구간을 확인하세요.');
+import { compile } from './engine.mjs?v=19';
 
-  if (
-    !left.some((x) => x !== 0) &&
-    (right === left || !right.some((x) => x !== 0))
-  )
-    throw Error('무음은 학습할 수 없습니다. 배경 소음을 선택하세요.');
+// One VM per take. Only the caller's transport can supply input or commit.
+// A fresh candidate cannot overwrite the host's last successful profile.
+export function createLearner({ src, values, rate }) {
+  const fx = compile(src, rate, true, { ...values, slider4: 0 });
+  if (!fx.supportsNoise) throw Error('지원하지 않는 학습 형식입니다.');
   if (!fx.liveNoise) fx.set('slider3', 1);
   fx.set('slider4', 1);
+  let frames = 0,
+    finished = false;
   const l = new Float64Array(128),
     r = new Float64Array(128);
-  // Repeat only the selected samples through FFT warmup and acquisition.
-  // Always scan the full selection. Bound extra passes for rejected audio.
-  const limit = fx.candidateNoise
-    ? Math.max(left.length, rate * 2)
-    : Math.max(left.length, Math.ceil(rate / 2));
-  let pos = 0,
-    nextReport = 0;
-  for (let i = 0; i < limit;) {
-    const n = Math.min(128, limit - i);
-    for (let j = 0; j < n; j++) {
-      l[j] = left[pos];
-      r[j] = right[pos];
-      if (++pos === left.length) pos = 0;
-    }
-    fx.block(n);
-    fx.processBlock(l, r, n);
-    i += n;
-    if (!fx.candidateNoise) continue;
-    const state = fx.noiseProgress();
-    if (i >= nextReport) {
-      report(state);
-      nextReport = i + rate / 10;
-    }
-    if (i >= left.length && state.accepted >= state.required) break;
-    if (i === limit)
-      throw Error(
-        '유효 소음 프레임 부족 (' +
-          state.accepted +
-          '/' +
-          state.required +
-          '). 말소리와 큰 소리가 없는 일정한 배경음을 선택하세요.',
-      );
-  }
-  fx.set('slider4', 0);
-  fx.block(1);
-  fx.sample(0, 0);
-  const profile = fx.captureProfile();
-  fx.restoreProfile(profile);
-  return profile;
+  return {
+    feed(left, right = left) {
+      if (finished || !left.length || left.length !== right.length)
+        throw Error('잘못된 학습 데이터');
+      for (let i = 0; i < left.length;) {
+        const n = Math.min(128, left.length - i, 128 - (frames % 128));
+        for (let j = 0; j < n; j++) {
+          l[j] = left[i + j];
+          r[j] = right[i + j];
+        }
+        if (frames % 128 === 0) fx.block(128);
+        fx.processBlock(l, r, n);
+        frames += n;
+        i += n;
+      }
+      return { frames, ...fx.noiseProgress(), meters: fx.meters() };
+    },
+    stop() {
+      if (finished || !frames) throw Error('재생된 원음이 없습니다.');
+      finished = true;
+      // The stop transition runs at @block or at the start of @sample.
+      // It closes the candidate before reading the control tick's input.
+      fx.set('slider4', 0);
+      fx.block(1);
+      fx.sample(0, 0);
+      const profile = fx.captureProfile();
+      fx.restoreProfile(profile);
+      return profile;
+    },
+  };
 }
-if (typeof self !== 'undefined')
+if (
+  typeof WorkerGlobalScope !== 'undefined' &&
+  self instanceof WorkerGlobalScope
+) {
+  let learner;
   self.onmessage = ({ data }) => {
     try {
-      self.postMessage({
-        profile: learn(data, (progress) => self.postMessage({ progress })),
-      });
+      if (data.type === 'start') {
+        learner = createLearner(data);
+        self.postMessage({ type: 'ready' });
+      } else if (data.type === 'audio' && learner) {
+        self.postMessage({
+          type: 'progress',
+          ...learner.feed(data.left, data.right),
+        });
+      } else if (data.type === 'stop' && learner) {
+        const profile = learner.stop();
+        learner = null;
+        self.postMessage({ type: 'done', profile });
+      } else throw Error('학습 엔진 버전이 맞지 않습니다. 새로고침해 주세요.');
     } catch (e) {
-      self.postMessage({ error: e.message });
+      learner = null;
+      self.postMessage({ type: 'error', error: e.message });
     }
   };
+}

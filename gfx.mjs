@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=18';
+import { compile } from './engine.mjs?v=19';
 
 // Only the interpreter invokes these canvas operations. Audio state lives
 // in the worker, so display code cannot directly modify its sample buffers.
@@ -113,6 +113,13 @@ export function panel(plugin, changed, fallback, rate = 48000) {
         !plugin.off &&
         Object.keys(next).some((k) => next[k] !== plugin.values[k])
       ) {
+        // During a take, only accept the plug-in's own stop gesture.
+        if (plugin.supportsNoise && plugin.values.slider4) {
+          if (next.slider4) return;
+          plugin.values.slider4 = 0;
+          changed();
+          return;
+        }
         Object.assign(plugin.values, next);
         for (const [key, v] of Object.entries(next)) engine.set(key, v);
         changed();
