@@ -1,6 +1,6 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r19-transport';
+const key = 'vox-r19-pocket';
 const files = [
   './',
   './index.html',
@@ -57,6 +57,7 @@ self.addEventListener('activate', (event) => {
         'vox-r16-learn',
         'vox-r17-float',
         'vox-r18-ui',
+        'vox-r19-transport',
       ]) {
         await caches.delete(old);
       }
