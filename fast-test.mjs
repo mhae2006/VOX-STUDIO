@@ -65,4 +65,33 @@ console.log(
   'PASS: equivalent samples, memory, FFT, budgets, recursion fallback',
 );
 const statefulWrite = compile('@sample\nb[(i+=1)]=spl0;', 48000, true);
-assert.equal(statefulWrite.accelerated, false);
+assert.equal(statefulWrite.execution, 'fast');
+
+// Exercise transitions between compiled statements and shared interpreter state.
+for (const [mode, src] of [
+  ['fast', '@sample\nb[(i+=1)]+=spl0; spl1=b[i];'],
+  ['fast', '@sample\nb[(i+1)%16]=spl0;i=(i+1)%16;spl1=b[i];'],
+  [
+    'mixed',
+    '@init\nfunction f(x)(x>0?f(x-1):gain;);\n@sample\ngain=spl0*.5;tmp=f(2);spl1=tmp+gain;',
+  ],
+  [
+    'mixed',
+    '@init\nfunction f(x)(x>0?f(x-1):1;);function g(x)(x*2;);\n@sample\ngain=g(spl0);x=f(2);spl1=x+gain;',
+  ],
+  ['interpreter', '@init\nfunction f(x)(x>0?f(x-1):1;);\n@sample\nspl0=f(2);'],
+]) {
+  const ref = compile(src),
+    fx = compile(src, 48000, true);
+  assert.equal(fx.execution, mode);
+  for (const n of [128, 128, 37]) {
+    ref.block(n);
+    fx.block(n);
+    const l = Float64Array.from({ length: n }, (_, i) => Math.sin(i)),
+      r = new Float64Array(n);
+    const expected = Array.from(l, (x) => ref.sample(x, 0));
+    fx.processBlock(l, r, n);
+    for (let i = 0; i < n; i++) assert.deepEqual([l[i], r[i]], expected[i]);
+  }
+}
+console.log('PASS: compiled, mixed and interpreted blocks, stateful indices');

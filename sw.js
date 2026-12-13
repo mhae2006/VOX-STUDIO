@@ -1,14 +1,14 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r10-reads';
+const key = 'vox-r11-blocks';
 const files = [
   './',
   './index.html',
-  './app.js?v=10',
-  './gfx.mjs?v=10',
-  './engine.mjs?v=10',
-  './render.mjs?v=10',
-  './worker.js?v=10',
+  './app.js?v=11',
+  './gfx.mjs?v=11',
+  './engine.mjs?v=11',
+  './render.mjs?v=11',
+  './worker.js?v=11',
   './manifest.json',
 ];
 const assets = new Set(
@@ -40,7 +40,7 @@ self.addEventListener('activate', (event) => {
         'vox-r6-loop',
         'vox-r7-zoom',
         'vox-r8-selection',
-        'vox-r9-gfx',
+        'vox-r9-gfx','vox-r10-reads',
       ]) {
         await caches.delete(old);
       }

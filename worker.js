@@ -1,7 +1,11 @@
-import { chain, wav } from './render.mjs?v=10';
+import { chain, wav } from './render.mjs?v=11';
 
 // Keep one chain alive across packets, including delay lines and @block state.
 let fx, rate, total, delay, position;
+const quantum = 128;
+// Keep double precision between effects and allocate scratch space once.
+const workL = new Float64Array(quantum),
+  workR = new Float64Array(quantum);
 self.onmessage = ({ data }) => {
   const { left, right } = data;
   // Clients predating streaming submit the complete file in one request.
@@ -21,6 +25,8 @@ self.onmessage = ({ data }) => {
       fx = chain(init.plugins ?? [], rate, true);
       delay = fx.reduce((n, e) => n + e.latency, 0);
       position = 0;
+      if (init.protocol === 2)
+        self.postMessage({ protocol: 2, modes: fx.map((e) => e.execution) });
     }
     if (!fx || position >= total || position + left.length > total)
       throw Error('렌더링 요청 순서 오류 · 파일을 다시 선택하세요.');
@@ -30,17 +36,23 @@ self.onmessage = ({ data }) => {
     const size = Math.max(0, position + count - Math.max(delay, position));
     const l = new Float32Array(size),
       r = new Float32Array(size);
-    let j = 0;
-    for (let i = 0; i < count; i++, position++) {
-      if (position % 128 === 0)
-        for (const e of fx) e.block(Math.min(128, total + delay - position));
-      let a = left[i] ?? 0,
-        b = right[i] ?? 0;
-      for (const e of fx) [a, b] = e.sample(a, b);
-      if (position >= delay) {
-        l[j] = a;
-        r[j++] = b;
+    for (let i = 0, j = 0; i < count;) {
+      const phase = position % quantum;
+      const n = Math.min(count - i, quantum - phase);
+      for (let k = 0; k < n; k++) {
+        workL[k] = left[i + k] ?? 0;
+        workR[k] = right[i + k] ?? 0;
       }
+      for (const effect of fx) {
+        if (!phase) effect.block(Math.min(quantum, total + delay - position));
+        effect.processBlock(workL, workR, n);
+      }
+      for (let k = Math.max(0, delay - position); k < n; k++) {
+        l[j] = workL[k];
+        r[j++] = workR[k];
+      }
+      position += n;
+      i += n;
     }
     const out = wav(l, r, rate, 24);
     self.postMessage(

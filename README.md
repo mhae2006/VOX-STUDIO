@@ -26,3 +26,10 @@ HTTPS 또는 localhost에서 실행합니다. 테스트 명령은 `node test.mjs
 지원되는 `@gfx`가 있으면 플러그인의 그리기 명령을 캔버스에 표시합니다. 포인터 입력과 슬라이더를 연결하며, **슬라이더 조절**에서 같은 값을 직접 변경할 수 있습니다. 표시 코드는 오디오와 별도로 실행하고, 미터에는 재생 위치가 속한 렌더링 블록 끝의 수치를 사용합니다.
 
 기본 도형, 텍스트, 일부 문자열 서식 및 마우스 입력을 지원합니다. 이미지 파일, REAPER 전용 API, 전체 애니메이션 및 공유 메모리 동작은 지원하지 않습니다. 화면을 해석하지 못하면 기본 슬라이더가 표시됩니다. 테스트는 `node gfx-test.mjs`로 실행합니다.
+
+## 렌더링 엔진 11
+
+- 128프레임씩 처리하며 플러그인 사이에서는 좌우 채널용 Float64 버퍼를 재사용합니다. FFT 크기별로 회전 계수와 순열을 한 번 계산합니다.
+- 고속 실행이 어려운 구문이 있으면 해당 `@sample` 최상위 문장만 인터프리터로 실행합니다. 플러그인 카드에 부분 또는 전체 호환 모드를 표시합니다. 브라우저 정책상 동적 컴파일을 사용할 수 없을 때는 전체 호환 모드로 실행합니다.
+- 구조 참고 자료는 [LMMS 믹서](https://github.com/LMMS/lmms/blob/master/src/core/Mixer.cpp), [ysfx 처리 루프](https://github.com/jpcima/ysfx/blob/master/sources/ysfx.cpp), [WDL EEL2 컴파일러](https://github.com/justinfrankel/WDL/blob/main/WDL/eel2/nseel-compiler.c)입니다. 외부 엔진을 설치할 필요는 없습니다.
+- `node fast-test.mjs`와 `node test.mjs`에서 처리 모드 선택과 기준 출력 일치 여부를 검사합니다.

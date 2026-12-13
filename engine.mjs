@@ -103,7 +103,30 @@ export function compile(source, rate = 48000, fast = false) {
     else env[frame?.instances.has(x) ? frame.prefix + x : x] = v;
     return v;
   }
+  // An FFT plan is reusable for every window of the same length.
   const fftScratch = new Map();
+  function planFFT(n) {
+    const cos = new Float64Array(n / 2),
+      sin = new Float64Array(n / 2);
+    for (let j = 0; j < n / 2; j++) {
+      const angle = (2 * Math.PI * j) / n;
+      cos[j] = Math.cos(angle);
+      sin[j] = Math.sin(angle);
+    }
+    const swap = [];
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) swap.push(2 * i, 2 * j);
+    }
+    return {
+      a: new Float64Array(2 * n),
+      cos,
+      sin,
+      swap: Uint16Array.from(swap),
+    };
+  }
   function fft(base, n, inverse) {
     if (
       !Number.isInteger(base) ||
@@ -115,29 +138,24 @@ export function compile(source, rate = 48000, fast = false) {
       base + 2 * n > 8388608
     )
       throw Error('FFT bounds');
-    let a = fftScratch.get(n);
-    if (!a) {
-      a = new Float64Array(2 * n);
-      fftScratch.set(n, a);
-    }
+    if (!fftScratch.has(n)) fftScratch.set(n, planFFT(n));
+    const { a, cos, sin, swap } = fftScratch.get(n);
     for (let i = 0; i < 2 * n; i++) a[i] = mem.get(base + i) || 0;
-    for (let i = 1, j = 0; i < n; i++) {
-      let bit = n >> 1;
-      for (; j & bit; bit >>= 1) j ^= bit;
-      j ^= bit;
-      if (i < j) {
-        for (let k = 0; k < 2; k++) {
-          let t = a[2 * i + k];
-          a[2 * i + k] = a[2 * j + k];
-          a[2 * j + k] = t;
-        }
-      }
+    for (let i = 0; i < swap.length; i += 2) {
+      const x = swap[i],
+        y = swap[i + 1];
+      const re = a[x],
+        im = a[x + 1];
+      a[x] = a[y];
+      a[x + 1] = a[y + 1];
+      a[y] = re;
+      a[y + 1] = im;
     }
     for (let len = 2; len <= n; len *= 2) {
+      const stride = n / len;
       for (let j = 0; j < len / 2; j++) {
-        let ang = ((inverse ? 2 : -2) * Math.PI * j) / len,
-          c = Math.cos(ang),
-          s = Math.sin(ang);
+        const c = cos[j * stride],
+          s = inverse ? sin[j * stride] : -sin[j * stride];
         for (let i = j; i < n; i += len) {
           let k = i + len / 2,
             r = a[2 * k] * c - a[2 * k + 1] * s,
@@ -204,12 +222,15 @@ export function compile(source, rate = 48000, fast = false) {
   };
   // Specialize the already validated sample expression. Plugin identifiers only
   // index Maps. Generated code uses numeric slots and fixed operator templates.
-  function specialize() {
+  function specialize(statements) {
+    const slow = [];
+
     const slots = new Map(),
       calls = new Map(),
       bodies = [],
       builtins = [],
       pending = new Set();
+    let nextFunction = 0;
     const variable = (name) => {
       if (!slots.has(name)) slots.set(name, slots.size);
       return 'v[' + slots.get(name) + ']';
@@ -220,7 +241,7 @@ export function compile(source, rate = 48000, fast = false) {
       const locals = new Map();
       if (def) for (const k of def.keys) locals.set(k, 'p' + locals.size);
       return {
-        number: (n) => value(String(Number(n))),
+        number: (n) => ({ code: String(Number(n)), simple: true }),
         seq: (a) =>
           value(
             a.length ? '(' + 'cost(' + a.length + '),' + argsOf(a) + ')' : '0',
@@ -243,6 +264,7 @@ export function compile(source, rate = 48000, fast = false) {
           if (!index)
             return {
               code: base,
+              simple: true,
               assign: (op, y) =>
                 op === '='
                   ? '(' + base + '=' + y + ')'
@@ -252,17 +274,14 @@ export function compile(source, rate = 48000, fast = false) {
           return {
             code: 'read(' + addr + ')',
             assign: (op, y) => {
-              // The interpreter may evaluate the index twice when assigning.
-              if (/(?:store|g[0-9]+|cost)\(|=(?!=)/.test(index.code))
-                throw Error('Stateful address requires interpreter');
+              // Match the interpreter: RHS first, then read address, then
+              // write address. Only a literal or bare variable can skip re-evaluation.
+              const mode = ['=', '+=', '-=', '*=', '/='].indexOf(op);
+              if (index.simple)
+                return 'store(' + y + ',' + addr + ',' + mode + ')';
+              if (addr.length > 8192) throw Error('Interpreter required');
               return (
-                'store(' +
-                y +
-                ',' +
-                addr +
-                ',' +
-                ['=', '+=', '-=', '*=', '/='].indexOf(op) +
-                ')'
+                'write(' + y + ',read(' + addr + '),' + addr + ',' + mode + ')'
               );
             },
           };
@@ -272,6 +291,7 @@ export function compile(source, rate = 48000, fast = false) {
             y = b.code;
           if (['=', '+=', '-=', '*=', '/='].includes(op))
             return value(a.assign(op, y));
+          if (op === '&') return value('(' + x + '&' + y + ')');
           if (op === '^') return value('Math.pow(' + x + ',' + y + ')');
           if (op === '==' || op === '!=')
             return value(
@@ -320,12 +340,12 @@ export function compile(source, rate = 48000, fast = false) {
           if (!calls.has(key)) {
             pending.add(key);
             if (
-              calls.size >= 256 ||
+              nextFunction >= 256 ||
               new Set(d.params).size !== d.params.length ||
               pending.size > 128
             )
               throw Error('Interpreter required');
-            const id = calls.size;
+            const id = nextFunction++;
             calls.set(key, id);
             const inner = scope(d, ns);
             const body = parse(d.source, inner).code;
@@ -350,7 +370,25 @@ export function compile(source, rate = 48000, fast = false) {
         },
       };
     }
-    const expr = parse(sections.sample, scope()).code;
+    // Reuse the validated interpreter's statement boundaries. If a statement
+    // cannot be emitted, retain its original closure and continue compiling.
+    // The env accessors below keep both paths on the same numeric slots.
+    const root = scope();
+    const fallback = {
+      statements,
+      recover(statement) {
+        for (const key of pending) calls.delete(key);
+        pending.clear();
+        // Do not recycle function IDs after discarding nested definitions.
+        slow.push(statement.run);
+        return value('slow[' + (slow.length - 1) + ']()');
+      },
+    };
+    const expr = parse(sections.sample, root, false, fallback).code;
+    if (slow.length && slow.length === statements.length) return null;
+    const leftSlot = variable('spl0'),
+      rightSlot = variable('spl1');
+
     const vars = new Float64Array(slots.size);
 
     const cost = (n) => {
@@ -372,6 +410,13 @@ export function compile(source, rate = 48000, fast = false) {
         else mem.set(i,r)
         return r
       }
+      function write(y,a,x,op){
+        const i=x>=0&&x<131071?(x+.00001)|0:address(x)
+        const r=op===0?y:op===1?a+y:op===2?a-y:op===3?a*y:a/y
+        if(i<131072)low[i]=r
+        else mem.set(i,r)
+        return r
+      }
     `;
     const build = new Function(
       'v',
@@ -380,14 +425,35 @@ export function compile(source, rate = 48000, fast = false) {
       'cost',
       'truth',
       'tick',
+      'slow',
       ...builtins.map((_, i) => 'f' + i),
       helpers +
         bodies.join('\n') +
-        ';return function sample(){let tmp;return ' +
+        ';function sample(){let tmp;return ' +
         expr +
-        '}',
+        '}' +
+        'return {sample,process(left,right,n,reset){for(let i=0;i<n;i++){' +
+        leftSlot +
+        '=left[i];' +
+        rightSlot +
+        '=right[i];reset();sample();' +
+        'left[i]=' +
+        leftSlot +
+        ';right[i]=' +
+        rightSlot +
+        ';' +
+        'if(!Number.isFinite(left[i])||!Number.isFinite(right[i]))throw Error("Non-finite DSP");}}}',
     );
-    const accelerated = build(vars, mem, low, cost, truth, tick, ...builtins);
+    const accelerated = build(
+      vars,
+      mem,
+      low,
+      cost,
+      truth,
+      tick,
+      slow,
+      ...builtins,
+    );
     for (const [name, i] of slots) {
       vars[i] = env[name] ?? 0;
       Object.defineProperty(env, name, {
@@ -397,9 +463,9 @@ export function compile(source, rate = 48000, fast = false) {
         },
       });
     }
-    return accelerated;
+    return { ...accelerated, slow: slow.length };
   }
-  function parse(s, emit, graphics = false) {
+  function parse(s, emit, graphics = false, plan = null) {
     let t = [],
       re =
         /\s*(?:(\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)|([a-z_$][\w.$]*)|(===|!==|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|\/=|[=+\-*/%^(),;?:!<>\[\]]))/iy,
@@ -445,7 +511,28 @@ export function compile(source, rate = 48000, fast = false) {
       let a = [];
       while (i < t.length && t[i] !== end) {
         if (take(';')) continue;
-        a.push(expr(0));
+        if (plan && end === undefined) {
+          if (emit) {
+            const statement = plan.statements[a.length];
+            try {
+              a.push(expr(0));
+            } catch (e) {
+              if (
+                ![
+                  'Recursive function requires interpreter',
+                  'Interpreter required',
+                ].includes(e.message)
+              )
+                throw e;
+              i = statement.end;
+              a.push(plan.recover(statement));
+            }
+          } else {
+            const run = expr(0);
+            plan.statements.push({ run, end: i });
+            a.push(run);
+          }
+        } else a.push(expr(0));
         if (t[i] !== end && i < t.length) need(';');
       }
       if (emit) return emit.seq(a);
@@ -716,16 +803,26 @@ export function compile(source, rate = 48000, fast = false) {
   const init = parse(code),
     slider = parse(sections.slider || ''),
     block = parse(sections.block || '');
-  let sample = parse(sections.sample),
-    accelerated = false;
+  const statements = [];
+  let sample = parse(
+    sections.sample,
+    null,
+    false,
+    fast ? { statements } : null,
+  );
+  let compiled = null;
+
   if (fast) {
     try {
-      sample = specialize();
-      accelerated = true;
+      compiled = specialize(statements);
+      if (compiled) sample = compiled.sample;
     } catch {
       /* CSP or unsupported specialization: keep the interpreter. */
     }
   }
+  const reset = () => {
+    budget = 2000000;
+  };
   const run = (f) => {
     budget = 2000000;
     return f();
@@ -767,7 +864,20 @@ export function compile(source, rate = 48000, fast = false) {
       };
     },
     sliders,
-    accelerated,
+    accelerated: !!compiled,
+    execution: compiled ? (compiled.slow ? 'mixed' : 'fast') : 'interpreter',
+    processBlock(left, right, n) {
+      if (compiled) return compiled.process(left, right, n, reset);
+      for (let i = 0; i < n; i++) {
+        env.spl0 = left[i];
+        env.spl1 = right[i];
+        run(sample);
+        if (!Number.isFinite(env.spl0) || !Number.isFinite(env.spl1))
+          throw Error('Non-finite DSP');
+        left[i] = env.spl0;
+        right[i] = env.spl1;
+      }
+    },
     get latency() {
       return env.pdc_delay || 0;
     },

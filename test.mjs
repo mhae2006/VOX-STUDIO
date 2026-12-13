@@ -89,3 +89,52 @@ onmessage({
 });
 assert.match(result.error, /플러그인/);
 console.log('PASS: old client, empty plugin list and invalid packet handling');
+
+// Compare a multi-plugin chain to the reference across unaligned packets.
+const effects = [
+  { src: '@block\ng=1/samplesblock;\n@sample\nspl0+=g;spl1-=g;', values: {} },
+  {
+    src: '@init\nfunction f(x)(x>0?f(x-1):0.75;);\n@sample\nspl0*=f(1);spl1*=.25;',
+    values: {},
+  },
+  { ...delayFx, off: true },
+  delayFx,
+];
+const testSignal = input.slice(0, 635);
+const expected = process(
+  testSignal,
+  testSignal,
+  chain(effects, 48000),
+  testSignal.length,
+);
+const output = [];
+const modes = [];
+globalThis.postMessage = (d) => {
+  if (d.error) throw Error(d.error);
+  if (d.modes) modes.push(...d.modes);
+  if (d.out) output.push(Buffer.from(d.out, 44));
+};
+for (let i = 0; i < testSignal.length; i += 73) {
+  const left = testSignal.slice(i, i + 73);
+  onmessage({
+    data: {
+      left,
+      right: left,
+      init:
+        i === 0
+          ? {
+              protocol: 2,
+              total: testSignal.length,
+              rate: 48000,
+              plugins: effects,
+            }
+          : null,
+    },
+  });
+}
+assert.deepEqual(modes, ['fast', 'mixed', 'fast']);
+assert.deepEqual(
+  Buffer.concat(output),
+  Buffer.from(wav(...expected, 48000, 24), 44),
+);
+console.log('PASS: mode reporting and mixed chains across partial blocks');

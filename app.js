@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=10';
+import { panel } from './gfx.mjs?v=11';
 const panels = new WeakMap();
 let snapshots = [];
 function displayMeters(frame) {
@@ -10,7 +10,7 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { compile } from './engine.mjs?v=10';
+import { compile } from './engine.mjs?v=11';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -332,6 +332,7 @@ function invalidate() {
   job?.terminate();
   job = null;
   pause(true);
+  document.querySelectorAll('.engine-mode').forEach((el) => el.remove());
   snapshots = [];
   packets = [];
   starts = [];
@@ -356,7 +357,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=10', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=11', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,
@@ -381,11 +382,29 @@ function render(delay = 0) {
         status('렌더링 실패 · ' + message);
       }
       worker.onerror = (e) => fail(e.message || '처리 오류');
-      worker.onmessage = ({ data: { out, last, error, protocol, meters } }) => {
+      worker.onmessage = ({
+        data: { out, last, error, protocol, meters, modes },
+      }) => {
         if (job !== worker) return;
         if (error) return fail(error);
         if (protocol !== 2)
           return fail('앱 버전이 일치하지 않습니다. 새로고침해 주세요.');
+        if (modes) {
+          let i = 0;
+          plugins.forEach((plugin, index) => {
+            if (plugin.off) return;
+            const mode = modes[i++];
+            if (mode === 'fast') return;
+            const note = document.createElement('small');
+            note.className = 'engine-mode';
+            note.textContent =
+              mode === 'mixed'
+                ? '일부 수식만 호환 모드로 처리합니다.'
+                : '호환 모드 · 이 플러그인은 렌더링이 오래 걸릴 수 있습니다.';
+            $('chain').children[index]?.append(note);
+          });
+          return;
+        }
         const progress = Math.floor((sent / total) * 100);
         if (!last) send();
         if (!header) {
