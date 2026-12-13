@@ -1,8 +1,18 @@
-import { panel } from './gfx.mjs?v=14';
+import { panel } from './gfx.mjs?v=15';
 const panels = new WeakMap();
 let snapshots = [];
+function packetAt(frame) {
+  let lo = 0,
+    hi = starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (starts[mid] <= frame) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
 function displayMeters(frame) {
-  const readings = snapshots[starts.findLastIndex((start) => start <= frame)];
+  const readings = snapshots[packetAt(frame)];
   let active = 0;
   for (const plugin of plugins) {
     if (plugin.off) continue;
@@ -10,11 +20,12 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { compile } from './engine.mjs?v=14';
+import { wavRate, fill } from './pcm.mjs?v=15';
+import { compile } from './engine.mjs?v=15';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
-let source, job, timer, url, context;
+let source, job, timer, url, context, contextRate;
 const plugins = [];
 const status = (text) => ($('status').textContent = text);
 const error = (text) => ($('error').textContent = text);
@@ -239,56 +250,28 @@ function pause(reset = false) {
 }
 // Decode selected PCM into bounded blocks. Short loops repeat inside the
 // block, avoiding one browser callback per pass.
-function fill(buf, start, end) {
-  let written = 0,
-    frame = start;
-  const channels = [buf.getChannelData(0), buf.getChannelData(1)];
-  while (written < buf.length) {
-    if (frame === end) frame = first;
-    const index = starts.findLastIndex((s) => s <= frame);
-    const pcm = packets[index];
-    const offset = frame - starts[index];
-    const n = Math.min(
-      buf.length - written,
-      pcm.byteLength / 6 - offset,
-      end - frame,
-      loop ? last - first - written : Infinity,
-    );
-    for (let c = 0; c < 2; c++) {
-      const samples = channels[c];
-      for (let i = 0, j = offset * 6 + c * 3; i < n; i++, j += 6)
-        samples[written + i] =
-          ((pcm[j] << 8) | (pcm[j + 1] << 16) | (pcm[j + 2] << 24)) /
-          2147483648;
-    }
-    written += n;
-    frame += n;
-    if (loop && written === last - first) {
-      for (const samples of channels)
-        for (let len = written; len < buf.length; len *= 2)
-          samples.copyWithin(len, 0, len);
-      break;
-    }
-  }
-}
 function pump() {
   if (!playing || context?.state !== 'running') return;
   if (!clockTimer) clockTimer = setInterval(updateHead, 60);
   const end = loop ? last : source.length;
-  if (buffering && !complete && ready < Math.min(end, cursor + 8 * 24576))
+  if (
+    buffering &&
+    !complete &&
+    ready < Math.min(end, cursor + 4 * source.sampleRate)
+  )
     return;
   buffering = false;
   while (cursor < ready && scheduled.length < 4) {
     const count =
       loop && ready >= last ? 24576 : Math.min(24576, ready - cursor);
     const buf = context.createBuffer(2, count, source.sampleRate);
-    fill(buf, cursor, end);
+    fill(buf, cursor, end, { loop, first, last, packetAt, packets, starts });
     const node = context.createBufferSource();
     node.buffer = buf;
     node.connect(context.destination);
     const start = Math.max(
       context.currentTime + 0.01,
-      scheduled.at(-1)?.end ?? 0,
+      scheduled[scheduled.length - 1]?.end ?? 0,
     );
     const item = {
       node,
@@ -317,7 +300,26 @@ function pump() {
 play.onclick = async () => {
   if (playing) return pause();
   try {
-    context ??= new AudioContext({ sampleRate: source.sampleRate });
+    if (
+      context &&
+      context.state !== 'closed' &&
+      contextRate !== source.sampleRate
+    ) {
+      context.onstatechange = null;
+      context.close().catch(() => {});
+      context = null;
+    }
+    if (!context || context.state === 'closed') {
+      contextRate = source.sampleRate;
+      try {
+        context = new AudioContext({ sampleRate: source.sampleRate });
+      } catch {
+        context = new AudioContext();
+      }
+    }
+    context.onstatechange = () => {
+      if (context.state === 'running' && playing) pump();
+    };
     playing = true;
     play.textContent = 'Ⅱ 일시정지';
     await context.resume();
@@ -375,7 +377,7 @@ function train(plugin) {
   }
   invalidate();
   try {
-    const worker = new Worker('./learn.mjs?v=14', { type: 'module' });
+    const worker = new Worker('./learn.mjs?v=15', { type: 'module' });
     training = { worker, plugin };
     plugin.values.slider4 = 1;
     status(range + ' · 원음 학습 중…');
@@ -414,7 +416,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=14', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=15', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,
@@ -476,6 +478,7 @@ function render(delay = 0) {
           ready += (out.byteLength - 44) / 6;
           packets.push(new Uint8Array(out, 44));
         }
+        if (last && ready !== total) return fail('WAV 길이가 원본과 다릅니다.');
         if (packets.length) {
           play.disabled = false;
           if (!last)
@@ -521,15 +524,25 @@ $('audio').onchange = async (e) => {
     delete p.profile;
     delete p.learnedRange;
   }
-  draw();
   source = null;
+  draw();
   invalidate();
   error('');
   status('음성 읽는 중…');
   $('name').textContent = file.name;
   try {
-    const decoder = new OfflineAudioContext(2, 1, 48000);
-    const buffer = await decoder.decodeAudioData(await file.arrayBuffer());
+    const bytes = await file.arrayBuffer();
+    const rate = wavRate(bytes);
+    let buffer;
+    try {
+      buffer = await new OfflineAudioContext(2, 1, rate).decodeAudioData(bytes);
+    } catch (e) {
+      if (rate === 48000) throw e;
+      buffer = await new OfflineAudioContext(2, 1, 48000).decodeAudioData(
+        await file.arrayBuffer(),
+      );
+      $('name').textContent += ' · 48 kHz 변환';
+    }
     if (buffer.duration > 300) throw Error('5분 이하의 파일을 선택하세요.');
     source = buffer;
     setupWave();
@@ -539,6 +552,7 @@ $('audio').onchange = async (e) => {
     $('name').textContent = '선택한 파일 없음';
     status('파일을 열 수 없습니다. ' + e.message);
   } finally {
+    if (source && source.sampleRate !== 48000) draw();
     $('open').disabled = false;
   }
 };
@@ -551,7 +565,10 @@ $('fx').onchange = async (e) => {
   for (const file of files) {
     try {
       const src = await file.text();
-      const { sliders, hasSerialize, supportsNoise } = compile(src, 48000);
+      const { sliders, hasSerialize, supportsNoise } = compile(
+        src,
+        source?.sampleRate ?? 48000,
+      );
       added.push({
         src,
         name: file.name,
@@ -670,7 +687,7 @@ function draw() {
       summary.textContent = '기본 슬라이더 · 지원하지 않는 플러그인 화면';
     }
     try {
-      view = panel(plugin, syncValues, fallback);
+      view = panel(plugin, syncValues, fallback, source?.sampleRate ?? 48000);
     } catch {
       fallback();
     }

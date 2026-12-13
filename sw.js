@@ -1,15 +1,16 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r14-noise';
+const key = 'vox-r15-dsp';
 const files = [
   './',
   './index.html',
-  './app.js?v=14',
-  './gfx.mjs?v=14',
-  './engine.mjs?v=14',
-  './render.mjs?v=14',
-  './worker.js?v=14',
-  './learn.mjs?v=14',
+  './app.js?v=15',
+  './gfx.mjs?v=15',
+  './engine.mjs?v=15',
+  './render.mjs?v=15',
+  './worker.js?v=15',
+  './learn.mjs?v=15',
+  './pcm.mjs?v=15',
   './manifest.json',
 ];
 const assets = new Set(
@@ -46,6 +47,7 @@ self.addEventListener('activate', (event) => {
         'vox-r11-blocks',
         'vox-r12-serialize',
         'vox-r13-slider',
+        'vox-r14-noise',
       ]) {
         await caches.delete(old);
       }

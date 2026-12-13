@@ -1,12 +1,11 @@
-import { compile } from './engine.mjs?v=14';
+import { compile } from './engine.mjs?v=15';
 export function chain(spec, rate, fast = false) {
   return spec
     .filter((f) => !f.off)
     .map((f) => {
-      let e = compile(f.src, rate, fast);
-      for (let k in f.values) e.set(k, f.values[k]);
+      const e = compile(f.src, rate, fast, f.values);
       if (e.supportsNoise) {
-        e.set('slider4', 0);
+        if (f.values?.slider4) e.set('slider4', 0);
         if (f.profile) e.restoreProfile(f.profile);
       }
       if (
@@ -18,12 +17,24 @@ export function chain(spec, rate, fast = false) {
       return e;
     });
 }
+// @block can establish PDC. Execute it exactly once before sizing the tail.
+export function begin(fx, total, rate = 96000) {
+  let delay = 0;
+  for (const e of fx) {
+    e.block(Math.min(128, total));
+    if (!Number.isInteger(e.latency) || e.latency < 0 || e.latency > rate * 10)
+      throw Error('Invalid latency');
+    delay += e.latency;
+  }
+  return delay;
+}
 export function process(l, r, fx, n) {
-  let delay = fx.reduce((a, e) => a + e.latency, 0),
+  let delay = begin(fx, n),
     L = new Float32Array(n),
     R = new Float32Array(n);
   for (let i = 0; i < n + delay; i++) {
-    if (i % 128 === 0) fx.forEach((e) => e.block(Math.min(128, n + delay - i)));
+    if ((i > 0 && i % 128 === 0) || (i === n && n < 128))
+      fx.forEach((e) => e.block(Math.min(128 - (i % 128), n + delay - i)));
     let a = l[i] || 0,
       b = r[i] || 0;
     for (let e of fx) [a, b] = e.sample(a, b);

@@ -1,5 +1,7 @@
 // Experimental EEL subset; bounded interpreter with optional worker specialization.
-export function compile(source, rate = 48000, fast = false) {
+export function compile(source, rate = 48000, fast = false, initial = {}) {
+  const owns = (object, key) =>
+    Object.prototype.hasOwnProperty.call(object, key);
   const env = Object.assign(Object.create(null), {
     srate: rate,
     $pi: Math.PI,
@@ -29,7 +31,7 @@ export function compile(source, rate = 48000, fast = false) {
     },
     defs = new Map(),
     sliders = [],
-    aliases = {};
+    aliases = Object.create(null);
   let budget = 0,
     frame = null,
     depth = 0;
@@ -47,7 +49,9 @@ export function compile(source, rate = 48000, fast = false) {
     if (!m) throw Error('Unsupported slider: ' + line);
     let key = 'slider' + m[1];
     if (m[2]) aliases[m[2].toLowerCase()] = key;
-    env[key] = +m[3];
+    const v = owns(initial, key) ? initial[key] : +m[3];
+    if (!Number.isFinite(v)) throw Error('Invalid slider');
+    env[key] = Math.min(+m[5], Math.max(+m[4], v));
     sliders.push({
       key,
       value: +m[3],
@@ -57,14 +61,14 @@ export function compile(source, rate = 48000, fast = false) {
       name: m[7],
     });
   }
-  const sections = {};
+  const sections = Object.create(null);
   for (const m of source.matchAll(
     /^@(\w+)[^\n]*\n([\s\S]*?)(?=^@\w+|(?![\s\S]))/gm,
   ))
     sections[m[1]] = m[2];
   // @serialize runs on project save/restore, never during offline rendering.
   // Leave its host-only file_* calls out of both DSP execution paths.
-  const hasSerialize = Object.hasOwn(sections, 'serialize');
+  const hasSerialize = owns(sections, 'serialize');
   // Only recognize the stereo NR layout. Never execute file operations.
   const fields = [
     'profilelocked',
@@ -126,16 +130,37 @@ export function compile(source, rate = 48000, fast = false) {
     exp2: (x) => 2 ** x,
     log2: Math.log2,
   };
+  // Keep private locals in the same slots across interpreted and compiled
+  // statements, isolated from globals and from other JSFX sections.
+  let section = 'init';
+  function resolve(x, d, prefix, part) {
+    if (!d) return x;
+    if (d.locals.has(x)) return ':' + part + ':' + d.name + ':' + x;
+    if (x.startsWith('this.')) {
+      let rest = x.slice(5);
+      while (rest.startsWith('.')) {
+        prefix = prefix.replace(/[^.]+\.$/, '');
+        rest = rest.slice(1);
+      }
+      return prefix + rest;
+    }
+    return d.instances.has(x.split('.')[0]) ? prefix + x : x;
+  }
+  function namespace(call, d, prefix) {
+    const full = resolve(call, d, prefix, '');
+    return call.includes('.')
+      ? full.slice(0, full.lastIndexOf('.') + 1)
+      : call + '.';
+  }
   function get(x) {
-    return frame?.keys.has(x)
-      ? (frame.values[x] ?? 0)
-      : frame?.instances.has(x)
-        ? (env[frame.prefix + x] ?? 0)
-        : (env[x] ?? 0);
+    if (!frame) return env[x] ?? 0;
+    if (frame.def.keys.has(x)) return frame.values[x] ?? 0;
+    return env[resolve(x, frame.def, frame.prefix, section)] ?? 0;
   }
   function put(x, v) {
-    if (frame?.keys.has(x)) frame.values[x] = v;
-    else env[frame?.instances.has(x) ? frame.prefix + x : x] = v;
+    if (!frame) env[x] = v;
+    else if (frame.def.keys.has(x)) frame.values[x] = v;
+    else env[resolve(x, frame.def, frame.prefix, section)] = v;
     return v;
   }
   // An FFT plan is reusable for every window of the same length.
@@ -148,6 +173,19 @@ export function compile(source, rate = 48000, fast = false) {
       cos[j] = Math.cos(angle);
       sin[j] = Math.sin(angle);
     }
+    // Split-radix output order. Map each natural bin to a complex slot.
+    const slots = new Uint16Array(n);
+    function walk(start, size, bin, stride) {
+      if (size <= 2) {
+        slots[bin & (n - 1)] = start;
+        if (size === 2) slots[(bin + stride) & (n - 1)] = start + 1;
+        return;
+      }
+      walk(start, size / 2, bin, 2 * stride);
+      walk(start + size / 2, size / 4, bin - stride, 4 * stride);
+      walk(start + (3 * size) / 4, size / 4, bin + stride, 4 * stride);
+    }
+    walk(0, n, 0, 1);
     const swap = [];
     for (let i = 1, j = 0; i < n; i++) {
       let bit = n >> 1;
@@ -159,10 +197,11 @@ export function compile(source, rate = 48000, fast = false) {
       a: new Float64Array(2 * n),
       cos,
       sin,
+      slots,
       swap: Uint16Array.from(swap),
     };
   }
-  function fft(base, n, inverse) {
+  function fft(base, n, inverse, reorder = false) {
     if (
       !Number.isInteger(base) ||
       !Number.isInteger(n) ||
@@ -174,36 +213,53 @@ export function compile(source, rate = 48000, fast = false) {
     )
       throw Error('FFT bounds');
     if (!fftScratch.has(n)) fftScratch.set(n, planFFT(n));
-    const { a, cos, sin, swap } = fftScratch.get(n);
-    for (let i = 0; i < 2 * n; i++) a[i] = mem.get(base + i) || 0;
-    for (let i = 0; i < swap.length; i += 2) {
-      const x = swap[i],
-        y = swap[i + 1];
-      const re = a[x],
-        im = a[x + 1];
-      a[x] = a[y];
-      a[x + 1] = a[y + 1];
-      a[y] = re;
-      a[y + 1] = im;
-    }
-    for (let len = 2; len <= n; len *= 2) {
-      const stride = n / len;
-      for (let j = 0; j < len / 2; j++) {
-        const c = cos[j * stride],
-          s = inverse ? sin[j * stride] : -sin[j * stride];
-        for (let i = j; i < n; i += len) {
-          let k = i + len / 2,
-            r = a[2 * k] * c - a[2 * k + 1] * s,
-            m = a[2 * k] * s + a[2 * k + 1] * c;
-          a[2 * k] = a[2 * i] - r;
-          a[2 * k + 1] = a[2 * i + 1] - m;
-          a[2 * i] += r;
-          a[2 * i + 1] += m;
+    const { a, cos, sin, swap, slots } = fftScratch.get(n);
+    budget -= n;
+    if (budget < 0) throw Error('DSP operation limit');
+    if (low && base + 2 * n <= low.length && !inverse)
+      a.set(low.subarray(base, base + 2 * n));
+    else
+      for (let i = 0; i < n; i++) {
+        const j = base + 2 * (inverse ? slots[i] : i);
+        a[i * 2] = mem.get(j);
+        a[i * 2 + 1] = mem.get(j + 1);
+      }
+    if (!reorder) {
+      for (let i = 0; i < swap.length; i += 2) {
+        const x = swap[i],
+          y = swap[i + 1];
+        const re = a[x],
+          im = a[x + 1];
+        a[x] = a[y];
+        a[x + 1] = a[y + 1];
+        a[y] = re;
+        a[y + 1] = im;
+      }
+      for (let len = 2; len <= n; len *= 2) {
+        const stride = n / len;
+        for (let j = 0; j < len / 2; j++) {
+          const c = cos[j * stride],
+            s = inverse ? sin[j * stride] : -sin[j * stride];
+          for (let i = j; i < n; i += len) {
+            let k = i + len / 2,
+              r = a[2 * k] * c - a[2 * k + 1] * s,
+              m = a[2 * k] * s + a[2 * k + 1] * c;
+            a[2 * k] = a[2 * i] - r;
+            a[2 * k + 1] = a[2 * i + 1] - m;
+            a[2 * i] += r;
+            a[2 * i + 1] += m;
+          }
         }
       }
     }
-    for (let i = 0; i < 2 * n; i++) mem.set(base + i, a[i]);
-    return 0;
+    if (low && base + 2 * n <= low.length && inverse) low.set(a, base);
+    else
+      for (let i = 0; i < n; i++) {
+        const j = base + 2 * (inverse ? i : slots[i]);
+        mem.set(j, a[i * 2]);
+        mem.set(j + 1, a[i * 2 + 1]);
+      }
+    return base;
   }
   Object.assign(fn, {
     memcpy: (dst, src, n) => {
@@ -230,8 +286,8 @@ export function compile(source, rate = 48000, fast = false) {
     },
     fft: (b, n) => fft(b, n, false),
     ifft: (b, n) => fft(b, n, true),
-    fft_permute: () => 0,
-    fft_ipermute: () => 0,
+    fft_permute: (b, n) => fft(b, n, true, true),
+    fft_ipermute: (b, n) => fft(b, n, false, true),
     memset: (b, v, n) => {
       b = Math.trunc(b);
       n = Math.trunc(n);
@@ -243,10 +299,14 @@ export function compile(source, rate = 48000, fast = false) {
         b + n > 8388608
       )
         throw Error('Memory bounds');
-      for (let i = 0; i < n; i++) {
-        tick();
-        mem.set(b + i, v);
-      }
+      if (low && b + n <= low.length) {
+        if ((budget -= n) < 0) throw Error('DSP operation limit');
+        low.fill(v, b, b + n);
+      } else
+        for (let i = 0; i < n; i++) {
+          tick();
+          mem.set(b + i, v);
+        }
       return b;
     },
   });
@@ -294,8 +354,7 @@ export function compile(source, rate = 48000, fast = false) {
           value('(truth(' + c.code + ')?' + y.code + ':' + z.code + ')'),
         ref(name, index) {
           const base =
-            locals.get(name) ??
-            variable(def?.instances.has(name) ? prefix + name : name);
+            locals.get(name) ?? variable(resolve(name, def, prefix, 'sample'));
           if (!index)
             return {
               code: base,
@@ -309,15 +368,8 @@ export function compile(source, rate = 48000, fast = false) {
           return {
             code: 'read(' + addr + ')',
             assign: (op, y) => {
-              // Match the interpreter: RHS first, then read address, then
-              // write address. Only a literal or bare variable can skip re-evaluation.
               const mode = ['=', '+=', '-=', '*=', '/='].indexOf(op);
-              if (index.simple)
-                return 'store(' + y + ',' + addr + ',' + mode + ')';
-              if (addr.length > 8192) throw Error('Interpreter required');
-              return (
-                'write(' + y + ',read(' + addr + '),' + addr + ',' + mode + ')'
-              );
+              return 'store(' + addr + ',' + y + ',' + mode + ')';
             },
           };
         },
@@ -326,7 +378,16 @@ export function compile(source, rate = 48000, fast = false) {
             y = b.code;
           if (['=', '+=', '-=', '*=', '/='].includes(op))
             return value(a.assign(op, y));
-          if (op === '&') return value('(' + x + '&' + y + ')');
+          if (['&', '|', '~', '<<', '>>'].includes(op))
+            return value('(' + x + (op === '~' ? '^' : op) + y + ')');
+          if (op === '%')
+            return value(
+              '((Math.trunc(Math.abs(' +
+                x +
+                '))%Math.trunc(Math.abs(' +
+                y +
+                ')))||0)',
+            );
           if (op === '^') return value('Math.pow(' + x + ',' + y + ')');
           if (op === '==' || op === '!=')
             return value(
@@ -361,15 +422,16 @@ export function compile(source, rate = 48000, fast = false) {
                 a[1].code +
                 '}return r})()',
             );
-          if (Object.hasOwn(fn, x)) {
+          if (owns(fn, x)) {
             if (!builtins.includes(fn[x])) builtins.push(fn[x]);
             return value('f' + builtins.indexOf(fn[x]) + '(' + argsOf(a) + ')');
           }
           const dot = x.lastIndexOf('.'),
             name = x.slice(dot + 1),
             d = defs.get(name);
-          const ns = dot < 0 ? prefix : x.slice(0, dot + 1);
+          const ns = namespace(x, def, prefix);
           const key = ns + name;
+
           if (pending.has(key))
             throw Error('Recursive function requires interpreter');
           if (!calls.has(key)) {
@@ -386,9 +448,7 @@ export function compile(source, rate = 48000, fast = false) {
             const body = parse(d.source, inner).code;
             pending.delete(key);
             const params = d.params.map((_, i) => 'p' + i + '=0').join(',');
-            let init = 'let tmp;';
-            for (let i = d.params.length; i < d.keys.size; i++)
-              init += 'let p' + i + '=0;';
+            const init = 'let tmp;';
             bodies.push(
               'function g' +
                 id +
@@ -437,16 +497,9 @@ export function compile(source, rate = 48000, fast = false) {
       function read(x){
         const i=(x+.00001)|0;return x>=0&&x<131071?low[i]:mem.get(address(x))
       }
-      function store(y,x,op){
+      function store(x,y,op){
         const i=x>=0&&x<131071?(x+.00001)|0:address(x)
         const a=i<131072?low[i]:mem.get(i)
-        const r=op===0?y:op===1?a+y:op===2?a-y:op===3?a*y:a/y
-        if(i<131072)low[i]=r
-        else mem.set(i,r)
-        return r
-      }
-      function write(y,a,x,op){
-        const i=x>=0&&x<131071?(x+.00001)|0:address(x)
         const r=op===0?y:op===1?a+y:op===2?a-y:op===3?a*y:a/y
         if(i<131072)low[i]=r
         else mem.set(i,r)
@@ -503,7 +556,7 @@ export function compile(source, rate = 48000, fast = false) {
   function parse(s, emit, graphics = false, plan = null) {
     let t = [],
       re =
-        /\s*(?:(\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)|([a-z_$][\w.$]*)|(===|!==|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|\/=|[=+\-*/%^(),;?:!<>\[\]]))/iy,
+        /\s*(?:(\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)|([a-z_$][\w.$]*)|(===|!==|==|!=|<=|>=|<<|>>|&&|\|\||\+=|-=|\*=|\/=|[&|~=+\-*/%^(),;?:!<>\[\]]))/iy,
       p = 0;
     while (s.slice(p).trim()) {
       if (graphics) {
@@ -583,7 +636,12 @@ export function compile(source, rate = 48000, fast = false) {
     function atom() {
       let x = t[i++];
       if (graphics && typeof x === 'object') return () => x.text;
-      if (typeof x === 'number') return emit ? emit.number(x) : () => x;
+      if (typeof x === 'number') {
+        if (t[i] !== '[') return emit ? emit.number(x) : () => x;
+        const literal = x;
+        x = ':' + literal;
+        env[x] = literal;
+      }
       if (x === '(') {
         let f = seq(')');
         need(')');
@@ -594,7 +652,7 @@ export function compile(source, rate = 48000, fast = false) {
         if (emit) return emit.unary(x, f);
         return () => (x === '-' ? -f() : x === '!' ? +!truth(f()) : f());
       }
-      if (typeof x !== 'string' || !/^[$#a-z_]/.test(x))
+      if (typeof x !== 'string' || !/^[:$#a-z_]/.test(x) || x === ':')
         throw Error('Expected expression');
       if (take('(')) {
         let a = [];
@@ -640,19 +698,17 @@ export function compile(source, rate = 48000, fast = false) {
             }
             return r;
           };
-        if (Object.hasOwn(fn, x)) return () => fn[x](...a.map(val));
+        if (owns(fn, x)) return () => fn[x](...a.map(val));
         let parts = x.split('.'),
-          name = parts.pop(),
-          prefix = parts.length ? parts.join('.') + '.' : '';
+          name = parts.pop();
         if (!defs.has(name)) throw Error('Unsupported function ' + x);
         return () => {
           let d = defs.get(name),
             args = a.map(val),
             old = frame;
           frame = {
-            keys: d.keys,
-            instances: d.instances,
-            prefix: prefix || old?.prefix || '',
+            def: d,
+            prefix: namespace(x, old?.def, old?.prefix ?? ''),
             values: Object.fromEntries(
               d.params.map((p, i) => [p, args[i] ?? 0]),
             ),
@@ -666,7 +722,7 @@ export function compile(source, rate = 48000, fast = false) {
           }
         };
       }
-      x = aliases[x] || x;
+      x = aliases[x] ?? x;
       if (emit) {
         let index = null;
         if (take('[')) {
@@ -688,6 +744,7 @@ export function compile(source, rate = 48000, fast = false) {
           return n;
         };
         f = () => mem.get(addr()) ?? 0;
+        f.addr = addr;
         f.set = (v) => {
           mem.set(addr(), v);
           return v;
@@ -703,7 +760,11 @@ export function compile(source, rate = 48000, fast = false) {
       '/=': 1,
       '?': 2,
       '||': 3,
-      '&&': 4,
+      '&&': 3,
+      '|': 6,
+      '~': 6,
+      '<<': 9,
+      '>>': 9,
       '&': 6,
       '==': 5,
       '!=': 5,
@@ -717,8 +778,8 @@ export function compile(source, rate = 48000, fast = false) {
       '-': 7,
       '*': 8,
       '/': 8,
-      '%': 8,
-      '^': 9,
+      '%': 9,
+      '^': 10,
     };
     function expr(n) {
       let a = atom();
@@ -744,9 +805,16 @@ export function compile(source, rate = 48000, fast = false) {
         if (k === 1) {
           if (!c.set) throw Error('Invalid assignment');
           a = () => {
-            let y = b(),
-              x = c();
-            return c.set(
+            const target = c.addr?.(),
+              y = b(),
+              x = op === '=' ? 0 : c.addr ? mem.get(target) : c();
+            const write = c.addr
+              ? (v) => {
+                  mem.set(target, v);
+                  return v;
+                }
+              : c.set;
+            return write(
               op === '='
                 ? y
                 : op === '+='
@@ -766,6 +834,14 @@ export function compile(source, rate = 48000, fast = false) {
           if (op === '||') return +(truth(x) || truth(b()));
           let y = b();
           switch (op) {
+            case '|':
+              return x | y;
+            case '~':
+              return x ^ y;
+            case '<<':
+              return x << y;
+            case '>>':
+              return x >> y;
             case '&':
               return x & y;
             case '+':
@@ -777,7 +853,7 @@ export function compile(source, rate = 48000, fast = false) {
             case '/':
               return x / y;
             case '%':
-              return x % y;
+              return Math.trunc(Math.abs(x)) % Math.trunc(Math.abs(y)) || 0;
             case '^':
               return x ** y;
             case '==':
@@ -827,7 +903,9 @@ export function compile(source, rate = 48000, fast = false) {
       instances = words(/instance\s*\(([^)]*)\)/i.exec(m[3])?.[1] || '');
     defs.set(m[1].toLowerCase(), {
       params,
-      keys: new Set([...params, ...locals]),
+      name: m[1].toLowerCase(),
+      keys: new Set(params),
+      locals: new Set(locals),
       instances: new Set(instances),
       source: code.slice(start, end - 1),
     });
@@ -863,6 +941,7 @@ export function compile(source, rate = 48000, fast = false) {
     return f();
   };
   run(init);
+  section = 'slider';
   run(slider);
   const meterNames =
     fast && sections.gfx
@@ -889,6 +968,7 @@ export function compile(source, rate = 48000, fast = false) {
       return (input, values, meters) => {
         Object.assign(env, meters, values, input);
         budget = 50000;
+        section = 'gfx';
         paint();
         const next = {};
         for (const { key, min, max } of sliders) {
@@ -918,6 +998,8 @@ export function compile(source, rate = 48000, fast = false) {
       checkBanks();
       if (
         profile.profilesrate !== rate ||
+        profile.profilelocked !== 1 ||
+        Math.max(profile[fields[1]], profile[fields[2]]) < 8 ||
         fields.some((k) => !Number.isFinite(profile[k])) ||
         banks.some(
           (k) =>
@@ -932,6 +1014,7 @@ export function compile(source, rate = 48000, fast = false) {
     accelerated: !!compiled,
     execution: compiled ? (compiled.slow ? 'mixed' : 'fast') : 'interpreter',
     processBlock(left, right, n) {
+      section = 'sample';
       if (compiled) return compiled.process(left, right, n, reset);
       for (let i = 0; i < n; i++) {
         env.spl0 = left[i];
@@ -944,19 +1027,22 @@ export function compile(source, rate = 48000, fast = false) {
       }
     },
     get latency() {
-      return env.pdc_delay || 0;
+      return env.pdc_delay ?? 0;
     },
     set(k, v) {
       let s = sliders.find((x) => x.key === k);
       if (!s || !Number.isFinite(v)) throw Error('Invalid slider');
       env[k] = Math.max(s.min, Math.min(s.max, v));
+      section = 'slider';
       run(slider);
     },
     block(n) {
+      section = 'block';
       env.samplesblock = n;
       run(block);
     },
     sample(l, r) {
+      section = 'sample';
       env.spl0 = l;
       env.spl1 = r;
       run(sample);
