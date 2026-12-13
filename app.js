@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=20';
+import { panel } from './gfx.mjs?v=22';
 const panels = new WeakMap();
 let snapshots = [];
 function packetAt(frame) {
@@ -20,8 +20,8 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { wavRate, fill, readWav, copyOriginal } from './pcm.mjs?v=20';
-import { compile } from './engine.mjs?v=20';
+import { wavRate, fill, readWav, copyOriginal } from './pcm.mjs?v=22';
+import { compile } from './engine.mjs?v=22';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -39,7 +39,7 @@ function releaseWorker() {
 function renderWorker() {
   clearTimeout(idleTimer);
   const worker =
-    idleWorker ?? new Worker('./worker.js?v=20', { type: 'module' });
+    idleWorker ?? new Worker('./worker.js?v=22', { type: 'module' });
   idleWorker = null;
   return worker;
 }
@@ -418,7 +418,7 @@ function endTraining() {
   clearTimeout(training.timeout);
   training.plugin.values.slider4 = 0;
   training = null;
-  $('add').disabled = false;
+  $('baby').disabled = $('add').disabled = false;
   $('bits').disabled = false;
 }
 function describeTake() {
@@ -505,6 +505,7 @@ function stopLearning() {
 }
 function train(plugin) {
   plugin.values.slider4 = 0;
+  if (loadingFX) return;
   error('');
   if (!source) {
     error('먼저 음성을 불러오세요.');
@@ -542,7 +543,7 @@ function train(plugin) {
     render();
   }
   try {
-    const worker = new Worker('./learn.mjs?v=20', { type: 'module' });
+    const worker = new Worker('./learn.mjs?v=22', { type: 'module' });
     t = training = {
       worker,
       plugin,
@@ -560,7 +561,7 @@ function train(plugin) {
       },
     };
     plugin.values.slider4 = 1;
-    $('add').disabled = true;
+    $('baby').disabled = $('add').disabled = true;
     $('bits').disabled = true;
     ready = source.length;
     complete = true;
@@ -771,11 +772,29 @@ $('audio').onchange = async (e) => {
 $('fx').onchange = async (e) => {
   const files = Array.from(e.target.files);
   e.target.value = '';
-  if (!files.length) return;
+  return addPlugins(files);
+};
+$('baby').onclick = () =>
+  addPlugins([
+    {
+      name: 'BABYONE.jsfx',
+      builtin: true,
+      async text() {
+        const response = await fetch('./plugins/BABYONE.jsfx?v=22');
+        if (!response.ok) throw Error('내장 파일을 불러오지 못했습니다.');
+        const src = await response.text();
+        if (!/^desc:BABY ONE\s*$/m.test(src))
+          throw Error('내장 파일을 확인해 주세요.');
+        return src;
+      },
+    },
+  ]);
+async function addPlugins(files) {
+  if (!files.length || loadingFX || training) return;
   if (playing) pause();
   loadingFX = true;
   play.disabled = true;
-  $('add').disabled = true;
+  $('baby').disabled = $('add').disabled = true;
   const errors = [],
     added = [];
   for (const file of files) {
@@ -786,6 +805,7 @@ $('fx').onchange = async (e) => {
       added.push({
         src,
         name: file.name,
+        builtin: !!file.builtin,
         sliders,
         hasSerialize,
         supportsNoise,
@@ -798,7 +818,7 @@ $('fx').onchange = async (e) => {
       errors.push(file.name + ' · ' + e.message);
     }
   }
-  $('add').disabled = false;
+  $('baby').disabled = $('add').disabled = false;
   loadingFX = false;
   play.disabled = !complete;
   error(errors.join(' / '));
@@ -807,8 +827,9 @@ $('fx').onchange = async (e) => {
     draw();
     render();
   }
-};
+}
 function draw() {
+  $('baby').hidden = plugins.some((p) => p.builtin);
   const root = $('chain');
   root.replaceChildren();
   if (!plugins.length) {

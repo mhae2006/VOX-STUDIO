@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=20';
+import { compile } from './engine.mjs?v=22';
 
 // One VM per take. Only the caller's transport can supply input or commit.
 // A fresh candidate cannot overwrite the host's last successful profile.

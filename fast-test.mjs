@@ -113,3 +113,17 @@ assert.deepEqual(firstKernel.sample(1, 0), reference.sample(1, 0));
 assert.equal(secondKernel.sample(1, 0)[1], 12);
 assert.deepEqual(firstKernel.sample(1, 0), reference.sample(1, 0));
 console.log('PASS split sample, nested loops and isolated kernel state');
+
+// Extended lookahead buffers and sparse pages can share one operation.
+const rings = `@init
+ring=375000; weights=401000; far=720000;
+@sample
+ring[18432+i]=spl0;weights[i]=spl1;
+memcpy(far,ring+18432,8);
+spl0=far[i]+weights[i];spl1=ring[18432+(i+7)%8];i=(i+1)%8;`;
+const direct = compile(rings, 48000, true);
+const paged = compile(rings, 48000, false);
+assert.equal(direct.execution, 'fast');
+for (let i = 0; i < 32; i++)
+  assert.deepEqual(direct.sample(i, -i / 2), paged.sample(i, -i / 2));
+console.log('PASS extended ring buffers and sparse memory');

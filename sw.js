@@ -1,16 +1,16 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r21-ui';
+const key = 'vox-r22-builtin';
 const files = [
   './',
   './index.html',
-  './app.js?v=21',
-  './gfx.mjs?v=20',
-  './engine.mjs?v=20',
-  './render.mjs?v=20',
-  './worker.js?v=20',
-  './learn.mjs?v=20',
-  './pcm.mjs?v=20',
+  './app.js?v=22',
+  './gfx.mjs?v=22',
+  './engine.mjs?v=22',
+  './render.mjs?v=22',
+  './worker.js?v=22',
+  './learn.mjs?v=22',
+  './pcm.mjs?v=22',
   './manifest.json',
 ];
 const assets = new Set(
@@ -26,7 +26,7 @@ self.addEventListener('install', (event) => {
       const entry = await cache.match(
         new URL('./index.html', self.registration.scope).href,
       );
-      if (!entry || !(await entry.text()).includes('./app.js?v=21'))
+      if (!entry || !(await entry.text()).includes('./app.js?v=22'))
         throw Error('Incomplete deployment');
       await self.skipWaiting();
     })(),
@@ -58,6 +58,7 @@ self.addEventListener('activate', (event) => {
         'vox-r17-float',
         'vox-r18-ui',
         'vox-r19-pocket',
+        'vox-r21-ui',
         'vox-r20-kernel',
         'vox-r19-transport',
       ]) {
@@ -76,7 +77,9 @@ self.addEventListener('fetch', (event) => {
     request.mode === 'navigate' &&
     (url.pathname === scope.pathname ||
       url.pathname === scope.pathname + 'index.html');
-  if (!page && !assets.has(request.url)) return;
+  const builtin =
+    url.href === new URL('./plugins/BABYONE.jsfx?v=22', scope).href;
+  if (!page && !builtin && !assets.has(request.url)) return;
   event.respondWith(
     (async () => {
       const cache = await caches.open(key);
@@ -91,7 +94,16 @@ self.addEventListener('fetch', (event) => {
           Response.error()
         );
       }
-      return (await cache.match(request)) || fetch(request);
+      const hit = await cache.match(request);
+      if (hit) return hit;
+      const response = await fetch(request);
+      if (
+        builtin &&
+        response.ok &&
+        !response.headers.get('content-type')?.includes('text/html')
+      )
+        await cache.put(request, response.clone()).catch(() => {});
+      return response;
     })(),
   );
 });

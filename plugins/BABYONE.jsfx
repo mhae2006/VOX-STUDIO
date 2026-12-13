@@ -1,0 +1,1081 @@
+desc:BABY ONE
+// Stereo linked voice processing; three-knob console.
+slider1:50<0,100,0.5>-잡음 억제 (%)
+slider2:0<-100,100,1>-선명도 (%)
+slider3:1<0,1,1{Live,HQ}>-Processing mode
+slider4:0<0,1,1{Process,Learn noise}>-Noise profile
+slider5:0<0,100,1>-침소리 억제 (%)
+slider6:0<0,2,1{Processed,Restoration delta,Aligned dry}>-Monitor
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+@init
+ext_noinit=1; ext_tail_size=-1; // Preserve learned noise across transport starts.
+function coef(t) (exp(-1/(max(1,srate)*t)););
+function db(x) (10^(x/20););
+function lp(x,a) instance(z) (z += a*(x-z); z;);
+function hpinit(f,q) instance(b0,b1,b2,a1,a2) local(c,a,w) (w=2*$pi*f/srate; c=cos(w); a=sin(w)/(2*q); b0=(1+c)/(2*(1+a)); b1=-2*b0; b2=b0; a1=-2*c/(1+a); a2=(1-a)/(1+a););
+function peakinit(f,q,g) instance(b0,b1,b2,a1,a2) local(w,c,alphaq,gainamp,d) (w=2*$pi*min(f,srate*.45)/srate;c=cos(w);alphaq=sin(w)/(2*q);gainamp=10^(g/40);d=1+alphaq/gainamp;b0=(1+alphaq*gainamp)/d;b1=-2*c/d;b2=(1-alphaq*gainamp)/d;a1=b1;a2=(1-alphaq/gainamp)/d;);
+function filt(x) instance(b0,b1,b2,a1,a2,z1,z2) local(y) (y=b0*x+z1; z1=b1*x-a1*y+z2; z2=b2*x-a2*y; y;);
+// Independent behavioral analog stages, not measured circuit replicas.
+// LIVE and HQ use first-order antialiasing via analytic antiderivatives (ADAA).
+// Algebraically stable first-order ADAA of residuals (no full oversampling).
+function oddres(u,v) local(su,sv,ss) (
+ abs(u)+abs(v)<.002 ? (-(u+v)*(u*u+v*v)/8) : (
+ su=sqrt(1+u*u);
+ u==v ? -u*u*u/(su*(su+1)) : (
+ sv=sqrt(1+v*v); ss=su+sv;
+ ss>2.001 ? (u+v)*(1/ss-.5) : -(u+v)*(u*u/(su+1)+v*v/(sv+1))/(2*ss);
+ );
+ );
+);
+function evenres(u,v) local(du,m,den) (
+ du=u-v; m=(u+v)*.5; den=1+u*v;
+ abs(u)+abs(v)<.002 ? ((u*u+u*v+v*v)/3) : abs(du)>.001 ? (1-(den>.0001?atan(du/den):atan(u)-atan(v))/du) : (m*m/(1+m*m)+du*du*(1-3*m*m)/(12*(1+m*m)^3));
+);
+function shape(x,d,o,e,hq) instance(prev,valid) local(u,v,du,m,oddpart,evenpart,y) (
+ u=d*x; v=hq && valid ? d*prev : u; du=u-v; m=(u+v)*.5;
+ oddpart=oddres(u,v);
+ evenpart=evenres(u,v);
+ y=x+(o*oddpart+e*evenpart)/d;
+ prev=x; valid=hq; y;
+);
+// Frequency-aware behavioral preamp: independent low-mid current proxy.
+// Dry path and small-signal slope unchanged. Only the nonlinear residual is added.
+// Fixed drive; no automatic makeup, no claim of a measured 1073 circuit replica.
+function preamp21(x,balance) instance(stage,body,bodylo,bodyhi,bodydc) local(y,lo,hi,band,res) (
+ y=stage.shape(x*.8,1.8,.14,.064*(1-.25*balance),1)/.8;
+ lo=bodylo.lp(x,preBodyLoK); hi=bodyhi.lp(x,preBodyHiK); band=hi-lo;
+ res=body.shape(band*.9,3.0,.075,.10,1)/.9-band;
+ y+res-bodydc.lp(res,dcK);
+);
+// Behavioral LC branch color: band-current proxy, bounded odd core compression.
+// Residual-only ADAA preserves the dry path and adds no integer sample delay.
+function calibrated(x,d,o,e,hq,trim) instance(stage) (stage.shape(x*trim,d,o,e,hq)/trim;);
+// Bounded magnetic loading memory, not a measured hysteresis loop.
+// Unity small-signal slope retained; only nonlinear residual coefficients change.
+function magnetic(x,d,o,e,hq,trim) instance(stage,mag) local(load) (
+ load=min(1,abs(x)*2.5); mag+= (load>mag?magAttack:magRelease)*(load-mag);
+ stage.shape(x*trim,d,o*(1+.12*mag),e,hq)/trim;
+);
+function corecolor(x,hq) instance(last,valid,lastint) local(u,v,d,y,ui,vi) (
+ u=3*x; v=valid?last:u; d=u-v;
+
+ y=hq && valid ? oddres(u,v) : oddres(u,u);
+ last=u; valid=hq; .18*y/3;
+);
+// Pultec makeup amplifier: asymmetric behavioral tube residual, unity small-signal slope.
+function eqtube(x,hq) instance(last,valid,lastodd,lasteven) local(u,v,d,m,y,oi,ei,vo,ve) (
+ u=1.6*x; v=valid?last:u; d=u-v; m=(u+v)*.5;
+
+ hq && valid ? (y=.045*oddres(u,v)+.065*evenres(u,v);) : (y=.045*oddres(u,u)+.065*evenres(u,u););
+ last=u; valid=hq; y/1.6;
+);
+// HQ: local interpolation at multiple scales, with flank and derivative guards.
+// Three-ms HEAVY lookahead. All reads are from available samples.
+// Ring indices are integral; normalize once, then wrap the two neighbours.
+function micro_smooth(buf,ix,st) local(mi,ml,mu) (
+ mi=ix>=4096?ix-4096:ix>=2048?ix-2048:ix;
+ ml=mi-st; ml<0 ? ml+=2048;
+ mu=mi+st; mu>=2048 ? mu-=2048;
+ .5*buf[mi]+.25*(buf[ml]+buf[mu]);
+);
+function micro_curv(buf,ix,st,rad) ( micro_smooth(buf,ix,st)-.5*(micro_smooth(buf,ix-rad,st)+micro_smooth(buf,ix+rad,st)); );
+function liprepair(x,amount,buf,fadebuf) instance(pos,fast,slow,prev,hold,curvbase,burstbase,burstfast,burstlow,burstage,burstgate,burstgain,liploenv,liphiEnv,lipquiet,liplock,lipguardlow,liplegacyage,liplegacygate,wetbase,wetenv,wetlow,wetgap,wetage,wetgain,microgain,ploslow,plosmix,compacthold,ctsumc,ctsuml,ctsumr,ctlast) local(c,idx,pl,pr,fl,fr,err,ref,side,score,w,out,d,step,agegate,rad,la,ra,lb,rb,center,resid,edge,threshold,weight,best,besterr,bd,bhi,bref,btrigger,bmix,lpv,blen,bj,bfrac,bnorm,ratiohp,activitygate,quietgate,shortlen,shortsum,shortnorm,sw,wetmid,wetratio,wettarget,wetprotect,wetmix,md,mfl,mj,mp,mc,ma,mb,mv,mcore,mleft,mright,mratio,mweight,mref,mvoice,mres,mout,mst,fxidx,fxj,fxk,fxw,fxb,fxwet,fxmicro,fxbest,fxerr,fxwetres,fxmicrores,plostarget,plosratio,plosband,fxadapt,fxlb,fxlw,fxlm,cti,ctj,ctval,ctprev,ctd,ctcore,ctleft,ctright,ctnc,ctnl,ctnr,ctedge,ctratio,ctconf,ctguard,ctbody) (
+ buf[pos]=x; fadebuf[16384+pos]=(x-ctlast)^2;ctlast=x; idx=(pos+2048-lipdetectdelay)%2048; c=buf[idx];
+ // Single-sample bounded interpolation. No wide predictors or extrapolation.
+ pl=buf[(idx+2047)%2048]; pr=buf[(idx+1)%2048]; fl=buf[(idx+2046)%2048]; fr=buf[(idx+2)%2048];
+ err=c-(pl+pr)*.5; d=abs(c-prev); prev=c;
+ side=max(abs(pl-fl),abs(pr-fr)); ref=max(.00006,max(curvbase*6,side*2.8));
+ score=abs(err)/ref;
+ agegate=min(1,max(0,(hold-srate*.025)/(srate*.015)));
+ w=agegate*min(1,max(0,(score-1)*.60))*min(1,max(0,1-abs(pl-pr)/max(.00006,abs(err)*1.2)));
+ // Sustained high-frequency material is not a click. Retain convex output.
+ w*=min(1,max(0,1-side/max(.00006,abs(err)*.50)));
+ // Extend detection to short bursts using original samples only.
+ best=.78*w; besterr=err;
+ amount>0 && agegate>0 ? (
+  rad=2;
+  loop(2,
+   la=buf[(idx+2048-rad)%2048]; ra=buf[(idx+rad)%2048];
+   lb=buf[(idx+2047-rad)%2048]; rb=buf[(idx+rad+1)%2048];
+   center=(la+ra)*.5; resid=c-center;
+   edge=max(max(abs(la-lb),abs(ra-rb)),max(abs(lb-buf[(idx+2046-rad)%2048]),abs(rb-buf[(idx+rad+2)%2048])));
+   threshold=max(.00012,max(curvbase*8,edge*5+abs(la-ra)*.35));
+   weight=agegate*.60*min(1,max(0,(abs(resid)/threshold-1)*.65));
+   weight*=min(1,max(0,1-edge/max(.00008,abs(resid)*.6)));
+   weight*=min(1,max(0,1-abs(la-ra)/max(.00012,abs(resid)*2.0)));
+   weight*=min(1,max(0,1-fast/max(.00012,slow*4)));
+   weight>best ? (best=weight; besterr=resid;);
+   rad+=1;
+  );
+ );
+ // Short noise-like attack after a quiet gap. Reduce only the local high-band residual.
+ // Never use repaired samples as detector input; terminate after a few ms.
+ bd=abs(c-pl); burstlow+=lipburstlow*(c-burstlow);
+ bhi=abs(c-burstlow); bref=max(.000045,burstbase);
+ burstfast+=lipburstfast*(bd-burstfast);
+ // Envelope-based short saliva bursts: use a persistent low-band estimate, not zero crossings.
+ lipguardlow+=lipguardcoef*(c-lipguardlow);
+ liploenv+=lipburstfast*(abs(lipguardlow)-liploenv);
+ liphiEnv+=lipburstfast*(bhi-liphiEnv);
+ ratiohp=liphiEnv/max(.000035,liploenv);
+ activitygate=min(1,max(0,(burstfast/max(.000075,bref*1.5)-1)*1.2));
+ quietgate=min(1,max(0,(ratiohp-.65)/.8));
+ lipquiet=burstfast<max(.00009,bref*1.7) ? min(srate*.02,lipquiet+1) : 0;
+ lipquiet>srate*.0025 ? (liplock=0;burstage=0;burstgate=0;);
+ btrigger=hold>srate*.012 && !liplock && burstfast>max(.000105,bref*2.5) && ratiohp>1.25;
+ btrigger && burstage<=0 ? (burstage=1;burstgate=1;);
+ burstage>0 ? (burstage+=1; burstage>srate*.013 ? (burstgate=0;liplock=1;););
+ 
+ // Keep the original narrow-burst detector as a fallback.
+ hold>srate*.025 && burstfast>max(.00016,bref*5.5) && bhi>abs(burstlow)*1.5 && abs(burstlow)<.006 && liplegacyage<=0 ? (liplegacyage=1;liplegacygate=1;);
+ liplegacyage>0 ? (liplegacyage+=1;liplegacyage>srate*.012 ? liplegacygate=0;liplegacyage>srate*.065 && burstfast<max(.00010,bref*1.8) ? liplegacyage=0;);
+ bmix=max(burstgate*activitygate*quietgate,liplegacygate*min(1,max(0,(burstfast/max(.00010,bref*2.5)-1)*1.7))*min(1,max(0,1-abs(burstlow)/.012)));
+ burstgain+=(bmix-burstgain)*(bmix>burstgain?lipfadeattack:lipburstrelease);
+ // Extra detector for low-mid wet clicks after a quiet interval. The low-band
+ // envelope vetoes sustained voiced sound; no full-band gate or zeroing.
+ wetmid=abs(burstlow-lipguardlow);
+ wetenv+=lipburstfast*(wetmid-wetenv);
+ wetlow+=lipwetlowcoef*(abs(lipguardlow)-wetlow);
+ wetratio=wetenv/max(.000035,wetbase);
+ wetgap=wetenv<max(.00010,wetbase*1.6) ? min(srate*.02,wetgap+1) : max(0,wetgap-4);
+ wetage<=0 && hold>srate*.025 && wetgap>srate*.003 && wetratio>2.3 && wetenv>.00012 && wetlow<max(.0015,wetenv*2.5) ? (wetage=1;wetgap=0;);
+ wetage>0 ? (wetage+=1;wetage>srate*.007 ? wetage=0;);
+ wetprotect=min(1,max(0,1-wetlow/max(.0005,wetenv*2.8)));
+ wettarget=wetage>0?min(1,max(0,(wetratio-1.5)*.35))*wetprotect:0;
+ wetgain+=(wettarget-wetgain)*(wettarget>wetgain?lipfadeattack:lipburstrelease);
+ wetbase+=(wetmid<wetbase?lipwetbasecoef:lipcoef)*(min(wetmid,max(.00009,wetbase*3))-wetbase);
+ // Preserve the low-band carrier; use a parallel residual, not cumulative cuts.
+ wetmix=.85*wetgain;
+ // Embedded micro-click: compare local band-limited curvature with both flanks.
+ // No silence prerequisite. A symmetric bounded local repair retains the carrier.
+ mweight=0; mres=0;
+ amount>0 && hold>srate*.025 && srate>=22050 ? (
+  md=fadeMD; mst=fadeMST; mfl=fadeMFL;
+  mcore=mleft=mright=0; mj=-2;
+  loop(5,
+   mp=idx+2048+mj*fadeStep;
+   mc=micro_curv(buf,mp,mst,md); mj==0 ? mres=mc;
+   ma=mp-mfl; mb=mp+mfl;
+   mv=micro_curv(buf,ma,mst,md); mleft+=mv*mv;
+   mv=micro_curv(buf,mb,mst,md); mright+=mv*mv;
+   mcore+=mc*mc; mj+=1;
+  );
+  mref=max(.000000025,max(mleft,mright)); mratio=sqrt(mcore/mref);
+  mvoice=min(1,max(0,(liphiEnv/max(.00005,liploenv)-.40)/.70));
+  mweight=.78*mvoice*min(1,max(0,(mratio-2.6)/2.2));
+  mweight=mweight*mweight/.78;
+ );
+ // Smooth the repair gain to prevent abrupt modulation of the mid-band residual.
+ microgain+=(mweight-microgain)*(mweight>microgain?microattack:microrelease);
+ // Store aligned raw masks and repair residuals. Analysis precedes output.
+ fadebuf[idx]=best; fadebuf[2048+idx]=besterr;
+ fadebuf[4096+idx]=burstgain; fadebuf[6144+idx]=wetmix; fadebuf[8192+idx]=microgain;
+ fadebuf[10240+idx]=burstlow-lipguardlow; fadebuf[12288+idx]=mres;
+ // Plosive-like low/mid onset proxy. No phoneme classifier; do not attenuate
+ // low frequencies or change detector sensitivity. Blend only mask smoothing.
+ plosratio=liploenv/max(.000035,ploslow);
+ plosband=liploenv/max(.000035,liploenv+liphiEnv);
+ plostarget=min(1,max(0,(plosratio-1.6)/2.2))*min(1,max(0,(plosband-.18)/.30))*min(1,max(0,(burstfast/max(.000075,bref)-1.2)/2));
+ plosmix+=(plostarget-plosmix)*(plostarget>plosmix?plosattack:plosrelease);
+ ploslow+=plosbasecoef*(liploenv-ploslow);
+ fadebuf[14336+idx]=plosmix;
+ fadebuf[18432+idx]=liploenv/max(.000035,liphiEnv);
+ burstbase+=lipcoef*(min(bd,max(.00010,bref*3))-burstbase);
+ slow+=lipcoef*(min(d,max(.00015,slow*5))-slow);
+ fast+=lipfast*(d-fast); curvbase+=lipcoef*(min(abs(err),max(.00004,curvbase*5))-curvbase);
+ // Centered raised-cosine crossfade on continuous repair weights, not on
+ // full-band volume. Keep isolated impulse repair sample-local.
+ idx=(pos+2048-lipdelay)%2048; c=buf[idx];
+ fxbest=fadebuf[idx]; fxerr=fadebuf[2048+idx]; fxwetres=fadebuf[10240+idx]; fxmicrores=fadebuf[12288+idx];
+ fxb=fxwet=fxmicro=0;
+ amount>0 ? (
+  fxidx=idx-fadehalf; fxidx<0 ? fxidx+=2048; fxk=0;
+  loop(2*fadehalf+1,
+   fxw=fadeweights[fxk];
+   fxb+=fxw*fadebuf[4096+fxidx]; fxwet+=fxw*fadebuf[6144+fxidx]; fxmicro+=fxw*fadebuf[8192+fxidx];
+   fxidx+=1; fxidx>=2048 ? fxidx=0; fxk+=1;
+  );
+  // Keep existing forward lookahead. Extend the past side of the mask
+  // kernel around plosive-like onsets for a smoother recovery, not a mute.
+  fxadapt=fadebuf[14336+idx];
+  fxadapt>.001 && fadelongpast>fadehalf ? (
+   fxlb=fxlw=fxlm=0;fxidx=idx-fadelongpast;fxidx<0 ? fxidx+=2048;fxk=0;
+   loop(fadelongpast+fadehalf+1,
+    fxw=fadelongweights[fxk];
+    fxlb+=fxw*fadebuf[4096+fxidx];fxlw+=fxw*fadebuf[6144+fxidx];fxlm+=fxw*fadebuf[8192+fxidx];
+    fxidx+=1;fxidx>=2048 ? fxidx=0;fxk+=1;
+   );
+   fxb+=(fxlb-fxb)*fxadapt;fxwet+=(fxlw-fxwet)*fxadapt;fxmicro+=(fxlm-fxmicro)*fxadapt;
+  );
+ );
+ // A broad transient is not sufficient evidence of a mouth click. Compare
+ // the local derivative energy with BOTH flanks on the original audio ring.
+ // A continuing consonant attack has energy in the future flank; a compact
+ // click has a local excess. Use the existing lookahead (no added PDC).
+ (
+  ctsumc+=fadebuf[16384+((idx+clickInner)%2048)]-fadebuf[16384+((idx+2048-clickInner-1)%2048)];
+  ctsuml+=fadebuf[16384+((idx+2048-clickGap)%2048)]-fadebuf[16384+((idx+2048-clickOuter-1)%2048)];
+  ctsumr+=fadebuf[16384+((idx+clickOuter)%2048)]-fadebuf[16384+((idx+clickGap-1)%2048)];
+  ctcore=max(0,ctsumc)/(2*clickInner+1);ctleft=max(0,ctsuml)/(clickOuter-clickGap+1);ctright=max(0,ctsumr)/(clickOuter-clickGap+1);
+  ctedge=max(ctleft,ctright);ctratio=ctcore/max(1e-10,ctedge);
+  ctconf=min(1,max(0,(ctratio-2.7)/3.5))*min(1,max(0,(sqrt(ctcore)-.00009)/.00015));
+  compacthold+=(ctconf-compacthold)*(ctconf>compacthold?clickAttack:clickRelease);
+  // Protect sustained / plosive-like onsets: cap old multi-ms masks unless
+  // there is independent compact-click evidence. Preserve sample-local repair.
+  ctguard=.06+.94*compacthold;
+  ctbody=min(1,max(0,(fadebuf[18432+idx]-.45)/1.05));
+  fxb=max(fxb*ctguard,.99*compacthold*(1-.92*ctbody)); fxwet*=ctguard;
+  fxmicro*=.70+.30*compacthold;
+ );
+ // Symmetric triangular lowpass: no additional delay on the delayed center.
+ lpv=c; amount>0 && fxb>.00001 ? (lpv=0;bnorm=0;blen=lipTriLen;bj=-blen; fxidx=idx-blen;fxidx<0 ? fxidx+=2048;
+ shortlen=lipTriShort;shortsum=shortnorm=0;
+ loop(2*blen+1,bfrac=blen+1-abs(bj);lpv+=bfrac*buf[fxidx];bnorm+=bfrac;
+ sw=max(0,shortlen+1-abs(bj));shortsum+=sw*buf[fxidx];shortnorm+=sw;bj+=1;fxidx+=1;fxidx>=2048 ? fxidx=0;);
+ // Preserve some mid-band articulation while maintaining strong upper-band repair.
+ lpv=(.66+.29*compacthold)*lpv/bnorm+(.34-.29*compacthold)*shortsum/shortnorm;);
+ out=c-amount*(fxbest*fxerr+(.97*fxb)*(c-lpv)*(1-fxbest)+fxwet*fxwetres*(1-fxbest)*(1-.55*fxb)+fxmicro*fxmicrores*(1-fxbest)*(1-.97*fxb)*(1-fxwet));
+ hold=min(srate,hold+1); pos=(pos+1)%2048; out;
+);
+// Reduced-order passive Pultec-inspired circuits (normalized impedances).
+// Low network: Zs=1+Ra/(1+s*Ta), Yload=.5+s*Tb/(Rb*(1+s*Tb)).
+// H=(1+.5+1/Rb)/(1+Zs*Yload); constant insertion-loss compensation.
+// Bilinear transform of the combined two-capacitor network, not two shelving EQs.
+function passive_low_init() instance(b0,b1,b2,a1,a2,z1,z2) local(ra,rb,ta,tb,kk,g,nn0,nn1,nn2,dd0,dd1,dd2,norm) (
+ ra=.85867; rb=1.08671; ta=1/(2*$pi*308.35); tb=1/(2*$pi*308.35); kk=2*srate;
+ g=1.5+1/rb;
+ nn0=g; nn1=g*(ta+tb)*kk; nn2=g*ta*tb*kk*kk;
+ dd0=1+(1+ra)*.5;
+ dd1=(ta+tb+(1+ra)*tb*(.5+1/rb)+.5*ta)*kk;
+ dd2=g*ta*tb*kk*kk; norm=dd0+dd1+dd2;
+ b0=(nn0+nn1+nn2)/norm; b1=2*(nn0-nn2)/norm; b2=(nn0-nn1+nn2)/norm;
+ a1=2*(dd0-dd2)/norm; a2=(dd0-dd1+dd2)/norm; z1=z2=0;
+);
+// High network: unit series resistor bypassed by a series RLC branch,
+// load=2; fixed insertion compensation of 1.5. Center prewarped to 12 kHz (Premium Broadcast B).
+// H=(s^2 L+s(R+1)+1/C)/(s^2 L+s(R+2/3)+1/C).
+function passive_high_init() instance(b0,b1,b2,a1,a2,z1,z2) local(rr,ww,kk,ll,cc,nn0,nn1,nn2,dd0,dd1,dd2,norm,rat,ref,qq,fc,fr) (
+ rr=.43486; kk=2*srate; fc=min(12000,srate*.40); fr=min(8000,srate*.30); ww=kk*tan($pi*fc/srate);
+ // Match lower-side bandwidth at 8 kHz to the 48 kHz reference.
+ rat=tan($pi*fr/srate)/tan($pi*fc/srate); ref=tan($pi*8000/48000)/tan($pi*12000/48000); qq=.73663*abs(ref-1/ref)/max(.1,abs(rat-1/rat));
+ ll=qq*(rr+2/3)/ww; cc=1/(ww*ww*ll);
+ nn0=1/cc; nn1=(rr+1)*kk; nn2=ll*kk*kk;
+ dd0=nn0; dd1=(rr+2/3)*kk; dd2=nn2; norm=dd0+dd1+dd2;
+ b0=(nn0+nn1+nn2)/norm; b1=2*(nn0-nn2)/norm; b2=(nn0-nn1+nn2)/norm;
+ a1=2*(dd0-dd2)/norm; a2=(dd0-dd1+dd2)/norm; z1=z2=0;
+);
+// Gentle RC high attenuation: separate fixed shelf, unity DC gain.
+function passive_air_init() instance(b0,b1,b2,a1,a2,z1,z2) local(gg,tt,kk,norm) (
+ gg=.965; kk=2*srate; tt=1/(kk*tan($pi*min(20000,srate*.40)/srate)); norm=1+tt*kk;
+ b0=(1+gg*tt*kk)/norm; b1=(1-gg*tt*kk)/norm; b2=0; a1=(1-tt*kk)/norm; a2=0; z1=z2=0;
+);
+function bpinit(f,q) instance(b0,b1,b2,a1,a2) local(w,a,c) (w=2*$pi*min(f,srate*.40)/srate; a=sin(w)/(2*q); c=cos(w); b0=a/(1+a); b1=0; b2=-b0; a1=-2*c/(1+a); a2=(1-a)/(1+a););
+function knee(x,t,ratio,w,low) local(d) (x<=low ? 1 : (d=9.085889638065037*log(max(x,1e-12)/t); d>=w*.5?db(-d*(1-1/ratio)):db(-(1-1/ratio)*(d+w*.5)^2/(2*w));););
+function smooth(x,y,a,b) (x+(x>y?a:b)*(y-x););
+// HQ 4x fractional windowed-sinc peak estimate. Not certified BS.1770.
+function tp11(x,active) instance(h0,h1,h2,h3,h4,h5,h6,h7,h8,h9,h10,h11,h12,h13,h14,h15) local(p1,p2,p3) (
+h15=h14; h14=h13; h13=h12; h12=h11; h11=h10; h10=h9; h9=h8; h8=h7; h7=h6; h6=h5; h5=h4; h4=h3; h3=h2; h2=h1; h1=h0; h0=x;
+ active ? (
+ p1=(-0.000249818008384338)*h0+(0.00176817504034772)*h1+(-0.00599553494975488)*h2+(0.0154912161206361)*h3+(-0.0345300006854841)*h4+(0.0721794778230873)*h5+(-0.163019506747724)*h6+(0.896704793738578)*h7+(0.28957871073014)*h8+(-0.105730254368937)*h9+(0.050025821746843)*h10+(-0.0234394137439833)*h11+(0.00987154982881968)*h12+(-0.00341299361275625)*h13+(0.000783055673840218)*h14+(-2.52785852674357e-05)*h15;
+ p2=(-0.000149278054130099)*h0+(0.00170787918706337)*h1+(-0.00645799913627455)*h2+(0.0175787207313225)*h3+(-0.0403416098341865)*h4+(0.0849361268784525)*h5+(-0.183822016068903)*h6+(0.626548176296656)*h7+(0.626548176296656)*h8+(-0.183822016068903)*h9+(0.0849361268784525)*h10+(-0.0403416098341865)*h11+(0.0175787207313225)*h12+(-0.00645799913627455)*h13+(0.00170787918706337)*h14+(-0.000149278054130099)*h15;
+ p3=(-2.52785852674357e-05)*h0+(0.000783055673840218)*h1+(-0.00341299361275625)*h2+(0.00987154982881968)*h3+(-0.0234394137439833)*h4+(0.050025821746843)*h5+(-0.105730254368937)*h6+(0.28957871073014)*h7+(0.896704793738578)*h8+(-0.163019506747724)*h9+(0.0721794778230873)*h10+(-0.0345300006854841)*h11+(0.0154912161206361)*h12+(-0.00599553494975488)*h13+(0.00176817504034772)*h14+(-0.000249818008384338)*h15;
+ max(abs(p1),max(abs(p2),abs(p3)));
+ ) : 0;
+);
+// LIVE: complementary causal filterbank. No audio FIFO, no future samples.
+// Power calibration uses the same sqrt-Hann FFT profile as HQ.
+function live_profile_map() local(b,j,k,sl,sr,w,canL,canR,scale) (
+ canL=profilelocked || leftnr.autoframes>0; canR=profilelocked || rightnr.autoframes>0;
+ liveReady=profilesrate==srate && (canL || canR);
+ liveConfidence=profilelocked?1:min(1,max(leftnr.autoframes,rightnr.autoframes)/16);
+ b=0; loop(liveBands,
+ k=liveBank+b*12; sl=sr=0; j=0;
+ loop(N/2+1,w=liveWeights+b*(N/2+1)+j; sl+=w[0]*nl[j]; sr+=w[0]*nnr[j];j+=1;);
+ k[9]=max(1e-12,canL && sl>1e-12?sl:sr); k[10]=max(1e-12,canR && sr>1e-12?sr:sl);
+ b+=1;);
+ liveDirty=0; liveMappedRate=profilesrate; liveMappedLock=profilelocked; liveMappedFrames=leftnr.frames+rightnr.frames;
+);
+// LIVE: causal slope predictor, robust innovation floor and short click continuation.
+// No lookahead; no integer sample delay. Conservative at sustained fricatives.
+function live_lip(x,amount) instance(p1,p2,base,activity,age,hold,rawprev,rawprev2,roughbase,roughfast,burstbase,burstfast,burstlow,burstage,burstgate,burstgain,liploenv,liphiEnv,lipquiet,liplock,lipguardlow,liplegacyage,liplegacygate) local(d,pred,err,score,w,y,innovation,roughref,side,limit,bd,bhi,bref,btrigger,bmix,ratiohp,activitygate,quietgate) (
+ // Raw history only: repaired samples never feed the predictor.
+ d=x-rawprev; side=abs(rawprev-rawprev2); roughref=max(.000025,roughbase);
+ limit=max(.00008,base*2); pred=rawprev+max(-limit,min(limit,rawprev-rawprev2));
+ err=x-pred; innovation=abs(x-2*rawprev+rawprev2);
+ score=innovation/max(.00012,max(roughref*6.5,side*2.7));
+ w=age>srate*.035 ? min(1,max(0,(score-1)*.45))*min(1,max(0,1-roughfast/max(.00012,roughref*5))):0;
+ // No burst hold or feedback. Keep at least 60% of the current sample.
+ bd=abs(d); burstlow+=lipburstlow*(x-burstlow); bhi=abs(x-burstlow);bref=max(.000045,burstbase);
+ burstfast+=lipburstfast*(bd-burstfast);
+ // Envelope-based short saliva bursts: use a persistent low-band estimate, not zero crossings.
+ lipguardlow+=lipguardcoef*(x-lipguardlow);
+ liploenv+=lipburstfast*(abs(lipguardlow)-liploenv);
+ liphiEnv+=lipburstfast*(bhi-liphiEnv);
+ ratiohp=liphiEnv/max(.000035,liploenv);
+ activitygate=min(1,max(0,(burstfast/max(.000075,bref*1.5)-1)*1.2));
+ quietgate=min(1,max(0,(ratiohp-.65)/.8));
+ lipquiet=burstfast<max(.00009,bref*1.7) ? min(srate*.02,lipquiet+1) : 0;
+ lipquiet>srate*.0025 ? (liplock=0;burstage=0;burstgate=0;);
+ btrigger=age>srate*.012 && !liplock && burstfast>max(.000105,bref*2.5) && ratiohp>1.25;
+ btrigger && burstage<=0 ? (burstage=1;burstgate=1;);
+ burstage>0 ? (burstage+=1; burstage>srate*.009 ? (burstgate=0;liplock=1;););
+ 
+ // Keep the original narrow-burst detector as a fallback.
+ age>srate*.025 && burstfast>max(.00016,bref*5.5) && bhi>abs(burstlow)*1.5 && abs(burstlow)<.006 && liplegacyage<=0 ? (liplegacyage=1;liplegacygate=1;);
+ liplegacyage>0 ? (liplegacyage+=1;liplegacyage>srate*.008 ? liplegacygate=0;liplegacyage>srate*.065 && burstfast<max(.00010,bref*1.8) ? liplegacyage=0;);
+ bmix=max(burstgate*activitygate*quietgate,liplegacygate*min(1,max(0,(burstfast/max(.00010,bref*2.5)-1)*1.7))*min(1,max(0,1-abs(burstlow)/.012)));
+ burstgain+=(bmix-burstgain)*(bmix>burstgain?lipfadeattack:lipburstrelease);
+ y=x-amount*(.48*w*err+.30*burstgain*(x-burstlow)*(1-.48*w)*min(1,max(0,(ratiohp-1.5)/2.5)));
+ burstbase+=lipcoef*(min(bd,max(.00010,bref*3))-burstbase);
+ base+=lipcoef*(min(abs(d),max(.00015,base*5))-base);
+ activity+=lipfast*(abs(d)-activity);
+ roughbase+=lipcoef*(min(innovation,max(.00009,roughref*5))-roughbase);
+ roughfast+=lipfast*(min(innovation,max(.0002,roughref*15))-roughfast);
+ rawprev2=rawprev;rawprev=x;p2=p1;p1=x;age=min(srate,age+1);y;
+);
+function spectral(buf,ola,work,noise,mask,raw,slow,candidate) instance(frames,holdon,autoframes,candidateframes,framelevel,bypassed,ddready,breathhold,learnbase,learnlow,learnskip) local(i,j,k,p,avg,g,fl,learn,sm,alpha,snr,protect,flux,prevp,onset,ready,frameRms,quietlimit,ratio,base,manual,prior,over,post,transient,floorGain,confidence,invnoise,ddbank,ddalpha,oldsnr,prob,protectbin,dist,harm,frequency,accept,adapt,adaptbank,noiseest,peakp,peakcount,midp,tonal,voiced,lowpeak,bp1,bp2,bn1,bn2,bc1,bc2,bt,breathfloor,br1,br2,learnpower,learnwarm,learnratio,learnclip,learnb1,learnb2,learnband) (
+ ddbank=buf==bl?285000:287048; adaptbank=buf==bl?289096:291144;
+ nr<.0001 && !learning ? (
+ !bypassed ? (memset(ddbank,0,N);memset(slow,0,N);i=0;loop(N/2+1,mask[i]=1;i+=1;);ddready=0;holdon=0;framelevel=0;breathhold=0;); bypassed=1;
+ ) : (bypassed=0;
+ i=0; avg=0; flux=0; prevp=0; peakp=0; midp=0; peakcount=0; lowpeak=0;
+ loop(N,j=(wr+i)%N; work[2*i]=buf[j]*win[i]; work[2*i+1]=0; i+=1;);
+ fft(work,N); fft_permute(work,N);
+ i=0; loop(N/2+1,p=work[2*i]^2+work[2*i+1]^2; raw[i]=p; avg+=p; i>=nrLowLo && i<nrMidLo ? lowpeak=max(lowpeak,p); i>=nrMidLo && i<=nrMidHi ? (midp+=p; peakp=max(peakp,p);); prevp+=slow[i]; flux+=max(0,p-slow[i]); i+=1;);
+ frameRms=sqrt(max(0,(4*avg-2*(raw[0]+raw[N/2]))/(N*N)));
+ framelevel=frameRms;
+ // Random stationary noise has nonzero positive spectral flux. Combine
+ // excess flux above its baseline with total-power onset instead of rejecting it.
+ onset=prevp>1e-10 ? min(1,max(max(0,(flux/max(avg,1e-12)-.45)*3),max(0,(avg/prevp-1.35)*.9))) : 1;
+ holdon=max(onset,holdon*.65);
+ quietlimit=max(.0003,min(.035,floorenv*4));
+ manual=learning;
+ // Conservative pre-NR spectral voicing guard. Reject multiple narrow strong peaks
+ // in the speech midband, not a lone hum. Speech and noise can still overlap.
+ i=max(2,nrMidLo); loop(max(0,min(N/2-1,nrMidHi)-i+1),
+ p=raw[i]; p>peakp*.055 && p>raw[i-1]*1.25 && p>raw[i+1]*1.25 && p>avg*.008 ? peakcount+=1; i+=1;);
+ tonal=midp/max(avg,1e-12); voiced=(peakcount>=2 && lowpeak>avg*.22) || (peakcount>=3 && tonal>.25 && peakp>avg*.10);
+ // Pre-NR broadband breath evidence, relative to learned noise, not absolute loudness.
+ bp1=bp2=bn1=bn2=bc1=bc2=0;
+ i=nrBreathLo;loop(max(0,nrBreathHi-i+1),
+ p=raw[i]; noiseest=max(1e-12,noise[i]);
+ i<nrBreathSplit ? (bp1+=p;bn1+=noiseest;bc1+=p>2.2*noiseest;) : (bp2+=p;bn2+=noiseest;bc2+=p>2.2*noiseest;);i+=1;);
+ br1=bp1/max(1e-12,bn1);br2=bp2/max(1e-12,bn2);
+ bt=profilelocked && !manual && profilesrate==srate && !voiced ? min(1,max(0,(min(br1,br2)-1.45)/1.8))*min(1,max(0,(min(bc1/max(1,nrBreathSplit-nrBreathLo),bc2/max(1,nrBreathHi-nrBreathSplit+1))-.12)/.24)) : 0;
+ breathhold+=(bt>breathhold?nrBreathAttack:nrBreathRelease)*(bt-breathhold);
+ // Manual session remains open until STOP. Only noise-like evidence is accumulated.
+ accept=learnwait<=0 && streamfill>=N && frameRms>1e-9;
+ manual && accept ? (
+  learnpower=avg; learnwarm=candidateframes>=max(8,ceil(.15*srate/H));
+  learnratio=learnpower/max(1e-12,learnbase);
+  learnb1=learnb2=0;
+  learnwarm ? (i=nrBreathLo;loop(max(0,nrBreathHi-i+1),i<nrBreathSplit?(learnb1+=candidate[i];):(learnb2+=candidate[i];);i+=1;););
+  learnband=learnwarm && (bp1>3.2*max(1e-12,learnb1) || bp2>3.2*max(1e-12,learnb2));
+  accept=!voiced && !(peakcount>=3 && peakp>avg*.075 && tonal>.30) && !(learnwarm && (learnratio>2.3 || learnband || (onset>.60 && learnratio>1.55)));
+  !voiced && learnwarm && learnratio<.40 ? learnlow+=1 : learnlow=0;
+  learnlow>=max(12,ceil(.25*srate/H)) ? (candidateframes=0;learnbase=0;learnlow=0;memset(candidate,0,N);accept=1;);
+  accept ? (candidateframes==0 ? learnbase=learnpower : learnbase+=.035*(learnpower-learnbase);) : learnskip+=1;
+ );
+ learn=streamfill>=N && frameRms>1e-9 && frameRms<quietlimit && onset<.18 && !voiced;
+ manual && accept ? candidateframes+=1;
+ !manual && (!profilelocked || profilesrate!=srate) && profilesrate==srate && learn ? autoframes+=1;
+ confidence=profilelocked?1:min(1,autoframes/16);
+ over=profilelocked?2.15:1.30;
+ i=0; loop(N/2+1,
+ p=raw[i];
+ prior=slow[i]; slow[i]+=.25*(p-slow[i]);
+ manual ? (accept ? (candidateframes<=1 ? candidate[i]=max(1e-12,p) : (learnclip=candidateframes>max(12,ceil(.20*srate/H))?min(p,6*max(1e-12,candidate[i])):p;candidate[i]+=(learnclip-candidate[i])/candidateframes;););) : !profilelocked && profilesrate==srate && learn ? (noise[i]<=0 ? noise[i]=max(1e-12,p) : (alpha=p<noise[i]?.12:.035; noise[i]=max(1e-12,noise[i]+alpha*(p-noise[i]));));
+ !manual && mode && profilesrate==srate && nr>0.0001 && noise[i]>0 ? (
+ ready=1;
+ // Adapt only during quiet stable frames, bounded around the learned profile.
+ noiseest=adaptbank[i]>0?adaptbank[i]:noise[i];
+ learn && breathhold<.12 && viVoice<.15 && p<noise[i]*2 ? (noiseest+=nrAdapt*(p-noiseest););
+ noiseest=max(noise[i]*.65,min(noise[i]*1.5,noiseest)); adaptbank[i]=noiseest;
+ invnoise=1/max(1e-12,noiseest); snr=p*invnoise;
+ // Profile-driven power subtraction with local transient protection.
+ ratio=p/max(1e-12,prior);
+ transient=holdon*min(1,max(0,(ratio-2)/5))*min(1,max(0,(snr-1)/3));
+ base=i<windbin?.18:.10;
+ post=max(0,snr-1);
+ oldsnr=ddbank[i]; ddalpha=nrDDSlow+(nrDDFast-nrDDSlow)*transient; prior=ddready?ddalpha*oldsnr+(1-ddalpha)*post:post;
+ // Preserve strong speech bins; do not exempt the whole speech frame.
+ // Soft speech-presence heuristic, not a calibrated probability model.
+ prob=min(1,max(0,(snr-1.2)/4));
+ frequency=i*nrBinHz; protectbin=0;
+ viPitch>65 && viPitch<500 && viConf>.35 && frequency>65 && frequency<4500 ? (
+ harm=max(1,floor(frequency/viPitch+.5)); dist=abs(frequency-harm*viPitch);
+ protectbin=min(1,viConf)*max(0,1-dist/max(nrBinHz,viPitch*.12))*prob;
+ );
+ g=max(base,prior/(prior+over)); g=max(g,.78*protectbin); g=max(g,viVoice*.45*min(1,max(0,(snr-1)/4)));
+ g=max(g,.95*max(0,1-1.5/max(1,snr)));
+ g=max(g,.85*transient*min(1,max(0,(snr-2)/4)));
+ // Coherent gain floor avoids isolated spectral holes in unvoiced breaths.
+ breathfloor=i>=nrBreathLo && i<=nrBreathHi ? .82 : .55;
+ g=max(g,breathhold*breathfloor);
+ ddbank[i]=min(1000,g*g*snr); g=1-nr*confidence*(1-g);
+ ) : (g=1; ddbank[i]=0;);
+ raw[i]=g; i+=1;);
+ mode ? (i=0; loop(N/2+1,
+ sm=.5*raw[i]+.25*raw[max(0,i-1)]+.25*raw[min(N/2,i+1)];
+ g=.65*raw[i]+.35*sm; mask[i]+=(g>mask[i]?nrOpen:nrClose*(1-.55*breathhold))*(g-mask[i]);
+ i+=1;); ddready=!manual;) : ddready=0;
+ );
+);
+// Linked stereo synthesis: same attenuation in both channels, preserve spatial image.
+function nr_render(buf,ola,work,mask,othermask) instance(autoframes) local(i,j,k,g) (
+ learning || nr<.0001 || profilesrate!=srate || !nrReady ? (
+ i=0;loop(hqDelay,j=(rd+i)%(2*N);ola[j]+=buf[(wr+hqStart+i)%N]*hqWeight[i];i+=1;);
+ ) : (
+ i=0;loop(N/2+1,g=nrLink==1?ml[i]:nrLink==2?mr[i]:max(mask[i],othermask[i])-(1-viVoice)*min(.08,.25*abs(mask[i]-othermask[i])); nr_sum+=1-g; nr_count+=1;
+ work[2*i]*=g;work[2*i+1]*=g;
+ i>0 && i<N/2 ? (k=N-i;work[2*k]*=g;work[2*k+1]*=g;);i+=1;);
+ fft_ipermute(work,N);ifft(work,N);
+ i=0;loop(hqDelay,j=(rd+i)%(2*N);ola[j]+=work[2*(hqStart+i)]*hqSynth[i];i+=1;);
+ );
+);
+
+N=2048; H=N/4; nrBinHz=srate/N; nrLowLo=ceil(65/nrBinHz); nrMidLo=ceil(350/nrBinHz); nrMidHi=floor(3500/nrBinHz); learnmin=max(8,ceil(.30*srate/H)); nrAdapt=1-exp(-H/(srate*2)); nrDDSlow=exp(-H/(srate*.083)); nrDDFast=exp(-H/(srate*.009)); nrOpen=1-exp(-H/(srate*.005)); nrClose=1-exp(-H/(srate*.014)); nrBreathLo=ceil(800/nrBinHz); nrBreathSplit=ceil(2800/nrBinHz); nrBreathHi=min(N/2,floor(9500/nrBinHz)); nrBreathAttack=1-exp(-H/(srate*.008)); nrBreathRelease=1-exp(-H/(srate*.085)); win=0; bl=2048; br=4096; ol=6144; orr=10240; wl=14336; wrr=18432; nl=22528; nnr=24576; ml=26624; mr=28672; rawl=30720; rawr=32768; slowl=34816; slowr=36864; dlbuf=40960; drbuf=73728;
+i=0;loop(N,win[i]=sqrt(.5-.5*cos(2*$pi*i/N));ml[i]=mr[i]=1;i+=1;);
+// HQ asymmetric WOLA: 2048 analysis, 768 synthesis, 512 hop.
+// Raised-cosine complementary 256-sample overlap with a flat center.
+// Product window sums to unity at every sample phase; inverse FFT scaling included.
+// Memory follows LIVE weights (ending at 302174).
+hqOverlap=H/2; hqDelay=H+hqOverlap; hqStart=N-hqDelay; hqSynth=303000; hqWeight=304024;
+i=0;loop(hqDelay,
+ hqWeight[i]=i<hqOverlap ? .5-.5*cos($pi*i/hqOverlap) : i<H ? 1 : .5+.5*cos($pi*(i-H)/hqOverlap);
+ hqSynth[i]=hqWeight[i]/(N*max(1e-12,win[hqStart+i]));i+=1;);
+// Twelve complementary causal bands; final band is residual.
+// Memory: 294000..294143 state, 306000..318299 precomputed power weights.
+liveBands=12; liveBank=294000; liveWeights=306000; liveStep=max(16,floor(srate*.001));
+liveP=1-coef(.018); liveFast=1-coef(.0015); liveOpen=1-coef(.002); liveClose=1-coef(.035); liveBreathAttack=1-exp(-liveStep/(srate*.008)); liveBreathRelease=1-exp(-liveStep/(srate*.085)); liveBreath=0;
+liveScale=min(1,srate/24000); liveDirty=1; liveReady=0; liveClock=0; liveAutoMap=0;
+b=0;loop(liveBands,k=liveBank+b*12; fc=b==0?110:b==1?180:b==2?300:b==3?500:b==4?850:b==5?1400:b==6?2300:b==7?3700:b==8?5800:b==9?8500:12500; k[0]=b<liveBands-1?1-exp(-2*$pi*fc*liveScale/srate):1; k[7]=k[8]=1;b+=1;);
+// Calculate exact complex responses of the complementary filters. For stationary
+// signals E[|FFT|^2]=variance*sum(window^2)=variance*N/2 for white noise.
+j=0;loop(N/2+1,
+ ww=2*$pi*j/N; ccw=cos(ww); ssw=sin(ww); prevre=previm=0;
+ b=0;loop(liveBands,k=liveBank+b*12; aa=k[0]; rr=1-aa; den=1-2*rr*ccw+rr*rr;
+ hre=aa*(1-rr*ccw)/den; him=-aa*rr*ssw/den;
+ liveWeights[b*(N/2+1)+j]=( (hre-prevre)^2+(him-previm)^2 )*(j==0||j==N/2?2:4)/(N*N);
+ prevre=hre;previm=him;b+=1;); j+=1;);
+microattack=1-coef(.00009); microrelease=1-coef(.00024); lipwetbasecoef=1-coef(.008); lipwetlowcoef=1-coef(.002); lipguardcoef=1-exp(-2*$pi*650/srate); lipfadeattack=1-coef(.00022); lipburstrelease=1-coef(.0013); lipburstlow=1-exp(-2*$pi*2200/srate); lipburstfast=1-coef(.00018); lipcoef=1-coef(.035); lipfast=1-coef(.001); lipdelay=min(768,max(8,floor(srate*.003))); lipamount=0;
+// Use the requested 0.30 ms where the existing detector lookahead permits.
+fadeMD=max(2,min(18,floor(srate*.000125))); fadeMST=max(1,floor(srate*.000055));
+fadeMFL=max(fadeMD*2,min(lipdelay-fadeMD*2-fadeMST-2,floor(srate*.00044)));
+fadeStep=max(1,floor(fadeMD*.5));
+lipTriLen=min(48,max(2,floor(srate*.00065))); lipTriShort=max(2,floor(lipTriLen*.20));
+fadeNeed=max(5,fadeMFL+fadeMD+2*fadeStep+fadeMST);
+fadehalf=max(0,min(floor(srate*.0003+.5),lipdelay-fadeNeed)); lipdetectdelay=lipdelay-fadehalf;
+// Separate memory after LIVE weights; ten 2048-sample planes per channel.
+fadeLeft=350000; fadeRight=375000; fadeweights=400000;
+i=0; fadeNorm=0; loop(2*fadehalf+1,fadeweights[i]=fadehalf>0?.5+.5*cos($pi*(i-fadehalf)/(fadehalf+1)):1;fadeNorm+=fadeweights[i];i+=1;);
+i=0;loop(2*fadehalf+1,fadeweights[i]/=fadeNorm;i+=1;);
+// Asymmetric mask kernel: same leading lookahead, longer trailing support.
+// Respect the 2048-sample audio/mask ring and existing PDC at all rates.
+fadelongpast=max(fadehalf,min(floor(srate*.0009+.5),2047-lipdelay));
+clickOuter=max(5,min(lipdelay-1,floor(srate*.0027)));clickInner=max(1,min(floor(srate*.00072),floor(clickOuter*.35)));clickGap=max(clickInner+1,min(clickOuter-1,floor(srate*.0015)));clickAttack=1-coef(.00010);clickRelease=1-coef(.00055);
+fadelongweights=401000; plosattack=1-coef(.00015);plosrelease=1-coef(.004);plosbasecoef=1-coef(.012);
+i=0;fadeNorm=0;loop(fadelongpast+fadehalf+1,
+ fwpos=i-fadelongpast;fwden=fwpos<0?fadelongpast+1:fadehalf+1;
+ fadelongweights[i]=.5+.5*cos($pi*fwpos/fwden);fadeNorm+=fadelongweights[i];i+=1;);
+i=0;loop(fadelongpast+fadehalf+1,fadelongweights[i]/=fadeNorm;i+=1;);
+look=max(1,min(32767,floor(srate*.002))); li=0;
+wr=rd=hop=0; nr_sum=nr_count=0; quiet=0.001; gate=1; ag=1; gr1=gr2=optfast=optslow=optdeep=1; lim=1; nr=slider1/100; bright=slider2; mode=-1;
+hl1.hpinit(65,.70710678); hr1.hpinit(65,.70710678);
+dcK=1-coef(.03); a15s=coef(15); optLong=coef(4); optMid=coef(1.2); aFast=coef(.00035); aSlow=coef(.9); a3=coef(.003); a80=coef(.08); a1=coef(.001); a65=coef(.065); a20=coef(.02); a250=coef(.25); a2s=coef(2); a10=coef(.01); a500=coef(.5);
+controlSmooth=1-a20;
+aFetShort=coef(.055); aFetLong=coef(.22); compStep=max(1,floor(srate/24000)); compTick=compStep-1; target1=target2=1; aDefFast=coef(.0015); aDefAttack=coef(.0015); aDefRelease=coef(.025); aLimAttack=coef(.00012); aLimRelFast=coef(.055); aLimRelSlow=coef(.18); liveCeiling=db(-6); tpCeiling=db(-3.35); tpGate=tpCeiling*0.281883937013; limtarget=1;
+preBodyLoK=1-coef(1/(2*$pi*160)); preBodyHiK=1-coef(1/(2*$pi*2200));
+magAttack=1-coef(.018); magRelease=1-coef(.12); optRelease=coef(.060/log(2)); kflux=1-coef(1/(2*$pi*95)); k180=1-coef(1/(2*$pi*180)); k500=1-coef(1/(2*$pi*500)); k1500=1-coef(1/(2*$pi*1500)); k3500=1-coef(1/(2*$pi*min(3500,srate*.35))); k6500=1-coef(1/(2*$pi*min(6500,srate*.35))); kair=1-coef(1/(2*$pi*min(10000,srate*.35)));
+// Fixed VO voicing; 4.2 kHz correction is separate from the Pultec circuit.
+pl4.peakinit(4200,1.35,-.39679); pr4.peakinit(4200,1.35,-.39679);
+pl1.passive_low_init(); pr1.passive_low_init(); pl3.passive_high_init(); pr3.passive_high_init();
+paL.passive_air_init(); paR.passive_air_init();
+pulfluxk=1-coef(1/(2*$pi*115));
+// Resonance filter bank memory is disjoint from FFT and limiter buffers.
+rbbase=284096; a150=coef(.15); a40=coef(.04); defgain=1; airgain=0; airL.hpinit(min(12000,srate*.36),.70710678); airR.hpinit(min(12000,srate*.36),.70710678); fixedtrim=db(-4); fettrim=db(2); ceiling=db(-3); knee1low=.20*db(-2); knee2low=.085*db(-3); resratio=10^(8/10); resstep=max(1,floor(srate/1000)); resclock=0; resrise=coef(.22)^resstep; resfall=coef(.10)^resstep; windbin=350*N/srate;
+// 40 log-spaced detectors; 640 slots at 284096, after candidate buffers.
+ri=0; loop(40,
+ rb=rbbase+ri*16; rf=150*(min(12000,srate*.35)/150)^(ri/39);
+ // coefficients fixed across modes; mode changes timing only
+ rq=7;
+ rw=2*$pi*rf/srate; ra=sin(rw)/(2*rq); rd0=1+ra;
+ rb[0]=ra/rd0; rb[1]=rf; rb[2]=-2*cos(rw)/rd0; rb[5]=(1-ra)/rd0; rb[12]=exp(-resstep/(srate*(rf<800?.16:.075))); rb[13]=exp(-resstep/(srate*(rf<800?.28:.15))); rb[14]=exp(-resstep/(srate*(rf<800?.16:.11)));
+ ri+=1;
+);
+presenceL.bpinit(2800,.8); presenceR.bpinit(2800,.8); essL.bpinit(6200,1.2); essR.bpinit(6200,1.2); essHiL.bpinit(9000,1.2); essHiR.bpinit(9000,1.2); essLoL.bpinit(4500,1.65); essLoR.bpinit(4500,1.65); essRelease=coef(.045); essAttack=coef(.0025); essEnergyAttack=coef(.0009); essEnergyRelease=coef(.018); essBodyL.bpinit(1600,.65); essBodyR.bpinit(1600,.65);
+ backupL=280000; backupR=282048; drybase=120000; dryright=160000; restbase=200000; restright=240000; monpos=0; metercoef=coef(.4);
+// Shared voice analysis: low-band periodicity proxy, spectral balance, breath likelihood.
+viDecay=coef(.025); viK=1-coef(.025); viSlow=1-coef(.8); viPitchK=1-coef(1/(2*$pi*350)); viLowK=1-coef(1/(2*$pi*180)); viHighK=1-coef(1/(2*$pi*3500));
+viPitch=0; viPeriod=0; viAge=0; viConf=0; viLast=0; viClock=0; viHyst=0; viBreath=0; viProx=0; viBalance=0; viNR=0;
+@serialize
+file_var(0,profilelocked); file_var(0,leftnr.frames); file_var(0,rightnr.frames); file_var(0,leftnr.autoframes); file_var(0,rightnr.autoframes); file_var(0,profilesrate); file_mem(0,nl,N); file_mem(0,nnr,N);
+@slider
+nr_target=slider1/100; bright_target=slider2;
+@block
+profilesrate<=0 ? profilesrate=srate;
+profilesrate!=srate && !profilelocked ? (profilesrate=srate; leftnr.autoframes=rightnr.autoframes=0; memset(nl,0,N); memset(nnr,0,N); liveDirty=1; liveReady=0;);
+nr_target=slider1/100; bright_target=slider2;
+// LEARN runs analysis-only in LIVE; it does not switch processing modes.
+mode!=slider3 ? (
+ // Preserve dry history for a bounded transition bridge. Different PDC values
+ // still imply a time-axis jump; this is not gapless phase-coherent switching.
+ modeSwitch=mode>=0; switchFromL=lastMixL; switchFromR=lastMixR;
+ mode=slider3; switchAge=0; switchWarm=modeSwitch && mode ? hqDelay+look+lipdelay : 0;
+ switchFade=max(1,floor(srate*.003)); switchEntry=max(1,floor(srate*.001)); leftnr.ddready=rightnr.ddready=leftnr.bypassed=rightnr.bypassed=0; ironColorL.mag=ironColorR.mag=outColorL.mag=outColorR.mag=pulOutL.mag=pulOutR.mag=0; memset(285000,0,8192); fbL=fbR=fetMemory=e1=e2=mem=0; compTick=compStep-1; target1=target2=1; fetSustain=optExposure=limStress=tpGuard=0; limtarget=1; tp11L.h0=tp11R.h0=0; tp11L.h1=tp11R.h1=0; tp11L.h2=tp11R.h2=0; tp11L.h3=tp11R.h3=0; tp11L.h4=tp11R.h4=0; tp11L.h5=tp11R.h5=0; tp11L.h6=tp11R.h6=0; tp11L.h7=tp11R.h7=0; tp11L.h8=tp11R.h8=0; tp11L.h9=tp11R.h9=0; tp11L.h10=tp11R.h10=0; tp11L.h11=tp11R.h11=0; tp11L.h12=tp11R.h12=0; tp11L.h13=tp11R.h13=0; tp11L.h14=tp11R.h14=0; tp11L.h15=tp11R.h15=0;  gr1=gr2=optfast=optslow=optdeep=1; scLowL.z=scLowR.z=0; se=fe=she=ds=0; essloE=essBodyE=essGainLo=essGainMid=essGainHi=0; essLoL.z1=essLoL.z2=essLoR.z1=essLoR.z2=essBodyL.z1=essBodyL.z2=essBodyR.z1=essBodyR.z2=0; env=floorenv=0; ressum=resprevsum=0; viThreshold=.0001; viSamplePeak=meterpower=0; leftnr.framelevel=rightnr.framelevel=0; nrReady=nrLink=0; tpL1=tpL2=tpL3=tpR1=tpR2=tpR3=0; hl1.z1=hl1.z2=hr1.z1=hr1.z2=0; ironL.z=ironR.z=outIronL.z=outIronR.z=0; preL.bodylo.z=preR.bodylo.z=preL.bodyhi.z=preR.bodyhi.z=preL.bodydc.z=preR.bodydc.z=0; dcL.z=dcR.z=fdL.z=fdR.z=odL.z=odR.z=0; presenceL.z1=presenceL.z2=presenceR.z1=presenceR.z2=essL.z1=essL.z2=essR.z1=essR.z2=essHiL.z1=essHiL.z2=essHiR.z1=essHiR.z2=0; outColorL.stage.valid=outColorR.stage.valid=0; viVoice=viPitch=viClock=viConf=viPeriod=viAge=viHyst=viP=viLP=viHP=viBreath=viProx=viBalance=viNR=0; viPitchLP.z=viHighLP.z=viPL.z=viPR.z=0; !modeSwitch ? (monpos=0; memset(drybase,0,160000);) : memset(restbase,0,80000);  pl1.z1=pl1.z2=pr1.z1=pr1.z2=pl3.z1=pl3.z2=pr3.z1=pr3.z2=pl4.z1=pl4.z2=pr4.z1=pr4.z2=paL.z1=paL.z2=paR.z1=paR.z2=0; pulIronL.z=pulIronR.z=0; pulOutL.stage.valid=pulOutR.stage.valid=0; pulDC_L.z=pulDC_R.z=0; coreL.valid=coreR.valid=0; eqtL.valid=eqtR.valid=0; eqdcL.z=eqdcR.z=0; leftnr.holdon=rightnr.holdon=0; memset(bl,0,20480); memset(ml,0,14336); memset(dlbuf,0,65536); memset(330000,0,4096); memset(fadeLeft,0,20480); memset(fadeRight,0,20480); lipL.pos=lipR.pos=0; lipL.fast=lipR.fast=lipL.slow=lipR.slow=lipL.prev=lipR.prev=lipL.curvbase=lipR.curvbase=lipL.hold=lipR.hold=0; lipL.hold=lipR.hold=fadehalf; li=0; lim=1; hold=0; resclock=0; resfast=resslow=0; ri=0; loop(40,rb=rbbase+ri*16; rb[3]=rb[4]=rb[6]=rb[7]=rb[8]=rb[9]=rb[10]=rb[11]=rb[15]=0; ri+=1;); gate=1; defgain=1; airgain=0; airL.z1=airL.z2=airR.z1=airR.z2=0; ae=ab=0; df=dslo=0; driverL.stage.valid=driverR.stage.valid=followL.stage.valid=followR.stage.valid=ironColorL.stage.valid=ironColorR.stage.valid=preL.stage.valid=preR.stage.valid=preL.body.valid=preR.body.valid=fetL.stage.valid=fetR.stage.valid=opL.stage.valid=opR.stage.valid=0; i=0; loop(N,ml[i]=mr[i]=1;i+=1;); wr=rd=hop=streamfill=0; pdc_delay=mode?hqDelay+look+lipdelay:0; pdc_bot_ch=0; pdc_top_ch=2;
+ b=0;loop(liveBands,k=liveBank+b*12; memset(k+1,0,11); k[7]=k[8]=1;b+=1;);liveDirty=1;liveClock=0;liveAutoMap=0;liveBypassed=0;liveBreath=0;leftnr.breathhold=rightnr.breathhold=0;
+ liveLipL.p1=liveLipL.p2=liveLipL.base=liveLipL.activity=liveLipL.age=liveLipL.rawprev=liveLipL.hold=liveLipL.rawprev2=liveLipL.roughbase=liveLipL.roughfast=0;
+ liveLipR.p1=liveLipR.p2=liveLipR.base=liveLipR.activity=liveLipR.age=liveLipR.rawprev=liveLipR.hold=liveLipR.rawprev2=liveLipR.roughbase=liveLipR.roughfast=0;
+ lipL.ctsumc=lipR.ctsumc=lipL.ctsuml=lipR.ctsuml=lipL.ctsumr=lipR.ctsumr=lipL.ctlast=lipR.ctlast=lipL.compacthold=lipR.compacthold=0; lipL.ploslow=lipR.ploslow=lipL.plosmix=lipR.plosmix=0; lipL.microgain=lipR.microgain=0; lipL.wetbase=lipL.wetenv=lipL.wetlow=lipL.wetgap=lipL.wetage=lipL.wetgain=0; lipR.wetbase=lipR.wetenv=lipR.wetlow=lipR.wetgap=lipR.wetage=lipR.wetgain=0; lipL.liploenv=0; lipL.liphiEnv=0; lipL.lipquiet=0; lipL.liplock=0; lipL.lipguardlow=0; lipL.liplegacyage=0; lipL.liplegacygate=0; lipR.liploenv=0; lipR.liphiEnv=0; lipR.lipquiet=0; lipR.liplock=0; lipR.lipguardlow=0; lipR.liplegacyage=0; lipR.liplegacygate=0; liveLipL.liploenv=0; liveLipL.liphiEnv=0; liveLipL.lipquiet=0; liveLipL.liplock=0; liveLipL.lipguardlow=0; liveLipL.liplegacyage=0; liveLipL.liplegacygate=0; liveLipR.liploenv=0; liveLipR.liphiEnv=0; liveLipR.lipquiet=0; liveLipR.liplock=0; liveLipR.lipguardlow=0; liveLipR.liplegacyage=0; liveLipR.liplegacygate=0; lipL.burstbase=0; lipL.burstfast=0; lipL.burstlow=0; lipL.burstage=0; lipL.burstgate=0; lipL.burstgain=0; lipR.burstbase=0; lipR.burstfast=0; lipR.burstlow=0; lipR.burstage=0; lipR.burstgate=0; lipR.burstgain=0; liveLipL.burstbase=0; liveLipL.burstfast=0; liveLipL.burstlow=0; liveLipL.burstage=0; liveLipL.burstgate=0; liveLipL.burstgain=0; liveLipR.burstbase=0; liveLipR.burstfast=0; liveLipR.burstlow=0; liveLipR.burstage=0; liveLipR.burstgate=0; liveLipR.burstgain=0; 
+ );
+ !mode && (liveDirty || liveMappedRate!=profilesrate || liveMappedLock!=profilelocked || liveMappedFrames!=leftnr.frames+rightnr.frames) ? live_profile_map();
+@sample
+// Slider 4 is the desired state, not a one-shot trigger. Commit only on STOP.
+slider4!=learning ? (
+ lastprofileslider=slider4; liveBreath=0; leftnr.breathhold=rightnr.breathhold=0;
+ learning ? (
+  learning=0; slider4=lastprofileslider=0;
+  max(leftnr.candidateframes,rightnr.candidateframes)>=learnmin ? (
+   leftnr.candidateframes>=learnmin ? memcpy(nl,backupL,N) : memcpy(nl,backupR,N);
+   rightnr.candidateframes>=learnmin ? memcpy(nnr,backupR,N) : memcpy(nnr,backupL,N);
+   leftnr.frames=max(leftnr.candidateframes,rightnr.candidateframes); rightnr.frames=leftnr.frames; leftnr.autoframes=rightnr.autoframes=0;
+   profilelocked=1; profilesrate=srate; liveDirty=1; !mode ? liveReady=0; learnfailed=0; leftnr.ddready=rightnr.ddready=0; memset(285000,0,8192); i=0;loop(N,ml[i]=mr[i]=1;i+=1;);
+  ) : (learnfailed=1;leftnr.ddready=rightnr.ddready=0;memset(285000,0,4096);i=0;loop(N,ml[i]=mr[i]=1;i+=1;););
+ ) : (
+  learning=1; slider4=lastprofileslider=1; learnfailed=0; leftnr.candidateframes=rightnr.candidateframes=0; leftnr.learnbase=rightnr.learnbase=leftnr.learnlow=rightnr.learnlow=leftnr.learnskip=rightnr.learnskip=0;
+  memset(backupL,0,N); memset(backupR,0,N); leftnr.ddready=rightnr.ddready=0; memset(285000,0,4096); i=0;loop(N,ml[i]=mr[i]=1;i+=1;); learnwait=N+(mode?lipdelay:0); streamfill=0;memset(slowl,0,N);memset(slowr,0,N);leftnr.holdon=rightnr.holdon=0; !mode ? hop=0;
+ );
+);
+learnwait=max(0,learnwait-1);
+nr+=(nr_target-nr)*controlSmooth; bright+=(bright_target-bright)*controlSmooth;
+lipamount+=(slider5/100-lipamount)*controlSmooth;
+drybase[monpos]=spl0; dryright[monpos]=spl1;
+ lipapply=learning?0:lipamount;
+ mode ? (l=lipL.liprepair(spl0,lipapply,330000,fadeLeft); r=lipR.liprepair(spl1,lipapply,332048,fadeRight);) : (l=liveLipL.live_lip(spl0,lipapply); r=liveLipR.live_lip(spl1,lipapply););
+ pk=max(abs(l),abs(r)); env=smooth(pk,env,a3,a80);
+// Adaptive floor, bounded expander; never hard gate.
+floorenv<=0 ? floorenv=0.0003; floorenv=smooth(max(0.00001,env),floorenv,a15s,a80);
+threshold=max(0.00015,min(0.012,floorenv*2.5));
+// LIVE fallback before a valid profile: conservative expander, no delay.
+!mode ? gate=smooth(1-nr*.35*max(0,1-env/threshold),gate,a3,a80);
+mode ? (
+ streamfill=min(N,streamfill+1); bl[wr]=l; br[wr]=r; wr=(wr+1)%N;
+ l=ol[rd]; r=orr[rd]; ol[rd]=orr[rd]=0; rd=(rd+1)%(2*N);
+ hop+=1; hop>=H ? (hop=0; nr_sum=nr_count=0; leftnr.spectral(bl,ol,wl,nl,ml,rawl,slowl,backupL); rightnr.spectral(br,orr,wrr,nnr,mr,rawr,slowr,backupR); // Do not let a silent or near-silent channel's unity mask defeat mono NR.
+ nrHasL=profilelocked || leftnr.autoframes>0; nrHasR=profilelocked || rightnr.autoframes>0;
+ nrLink=rightnr.framelevel<max(1e-8,leftnr.framelevel*.001) && nrHasL ? 1 : leftnr.framelevel<max(1e-8,rightnr.framelevel*.001) && nrHasR ? 2 : 0;
+ nrReady=(nrHasL && nrHasR) || nrLink>0;
+ leftnr.nr_render(bl,ol,wl,ml,mr); rightnr.nr_render(br,orr,wrr,mr,ml););
+);
+!mode ? (
+ // Collect the existing FFT profile without routing audio through its buffer.
+ // Manual learning uses the original hop; automatic learning is throttled to N.
+ learning || (!profilelocked && nr>.0001 && max(leftnr.autoframes,rightnr.autoframes)<32) ? (
+ streamfill=min(N,streamfill+1); bl[wr]=l;br[wr]=r;wr=(wr+1)%N;hop+=1;
+ hop>=(learning?H:N) ? (hop=0;leftnr.spectral(bl,ol,wl,nl,ml,rawl,slowl,backupL);rightnr.spectral(br,orr,wrr,nnr,mr,rawr,slowr,backupR);
+ !learning && leftnr.autoframes+rightnr.autoframes>=liveAutoMap+4 ? (liveAutoMap=leftnr.autoframes+rightnr.autoframes;liveDirty=1;););
+ ) : (hop=0;streamfill=0;);
+ // Skip the filterbank when NR is disabled; reset only on transition.
+ nr<.0001 && !learning ? (
+  !liveBypassed ? (b=0;loop(liveBands,k=liveBank+b*12;memset(k+1,0,8);k[7]=k[8]=1;k[11]=0;b+=1;);liveClock=0;liveBreath=0;);
+  liveBypassed=1;nr_sum=nr_count=0;gate=1;
+ ) : (liveBypassed=0;
+ liveTick=0;liveClock+=1;liveClock>=liveStep?(liveClock=0;liveTick=1;);
+ // Use previous tick's band energies for coherent causal breath protection.
+ liveTick ? (
+ lbp1=lbp2=lbn1=lbn2=0; b=4;loop(7,k=liveBank+b*12;
+ b<7 ? (lbp1+=k[3]+k[4];lbn1+=k[9]+k[10];) : (lbp2+=k[3]+k[4];lbn2+=k[9]+k[10];);b+=1;);
+ lbtarget=liveReady && profilelocked && !learning && profilesrate==srate ? min(1,max(0,(min(lbp1/max(1e-12,lbn1),lbp2/max(1e-12,lbn2))-2.4)/2.8))*(1-.65*viVoice) : 0;
+ liveBreath+=(lbtarget>liveBreath?liveBreathAttack:liveBreathRelease)*(lbtarget-liveBreath);
+ );
+ prevll=prevrr=0; liveOutL=l;liveOutR=r;nr_sum=0;nr_count=liveBands;
+ b=0;loop(liveBands,
+ k=liveBank+b*12;
+ b<liveBands-1?(k[1]+=k[0]*(l-k[1]); k[2]+=k[0]*(r-k[2]); ll=k[1];rr=k[2];):(ll=l;rr=r;);
+ bandl=ll-prevll;bandr=rr-prevrr;prevll=ll;prevrr=rr;
+ k[3]+=liveP*(bandl*bandl-k[3]);k[4]+=liveP*(bandr*bandr-k[4]);
+ k[5]+=liveFast*(bandl*bandl-k[5]);k[6]+=liveFast*(bandr*bandr-k[6]);
+ liveTick ? (
+ liveReady && !learning && profilesrate==srate ? (
+ snrSlow=max(k[3]/k[9],k[4]/k[10]);snrFast=max(k[5]/k[9],k[6]/k[10]);
+ postlive=max(0,max(snrSlow,.7*snrFast)-1);k[11]+=.35*(postlive-k[11]);
+ gLive=max(b==0?.18:.10,k[11]/(k[11]+(profilelocked?2.15:1.30)));
+ // Preserve signal onsets and strong speech; never protect noise just because it is voiced.
+ gLive=max(gLive,.95*max(0,1-1.5/max(1,snrFast)));
+ gLive=max(gLive,.88*min(1,max(0,(snrFast-3)/6))*min(1,max(0,(snrFast/max(1,snrSlow)-1.5)/2)));
+ gLive=max(gLive,liveBreath*(b>=4?.78:.45));
+ k[8]=1-liveConfidence*(1-gLive);
+ ):(k[8]=1;k[11]=0;);
+ );
+ k[7]+=(k[8]>k[7]?liveOpen:liveClose*(1-.45*liveBreath))*(k[8]-k[7]);
+ liveCut=liveReady && !learning && profilesrate==srate ? nr*(1-k[7]):0;
+ liveOutL-=liveCut*bandl;liveOutR-=liveCut*bandr;nr_sum+=liveCut;b+=1;
+ );
+ l=liveOutL;r=liveOutR;(liveReady && profilesrate==srate) || learning ? gate=1;
+ );
+ );
+mode ? gate=1; l*=gate; r*=gate;
+ restidx=(monpos+40000-(mode?hqDelay+lipdelay:0))%40000; restbase[monpos]=drybase[restidx]-l; restright[monpos]=dryright[restidx]-r;
+l=hl1.filt(l); r=hr1.filt(r);
+// Shared analysis, stereo linked. Hysteretic low-band crossings estimate pitch only when consistent.
+viMono=(l+r)*.5; viLow=viPitchLP.lp(viMono,viPitchK); viHigh=viMono-viHighLP.lp(viMono,viHighK);
+viP+=viK*((l*l+r*r)*.5-viP); viLP+=viK*(viLow*viLow-viLP); viHP+=viK*(viHigh*viHigh-viHP);
+viAge=min(srate,viAge+1); viClock+=1; viClock>=16 ? (viClock=0; viThreshold=max(.0001,.15*sqrt(max(0,viLP))););
+viLow < -viThreshold ? viHyst=1;
+viHyst && viLow>viThreshold ? (
+ viHyst=0; viAge>=srate/500 && viAge<=srate/65 ? (
+ viConsistency=viPeriod>0?max(0,1-abs(viAge-viPeriod)/max(1,viPeriod)*4):0;
+ viConf+=.25*(viConsistency-viConf); viPeriod=viPeriod>0?.75*viPeriod+.25*viAge:viAge;
+ ) : viConf*=.65; viAge=0;
+);
+viAge>srate/50 ? viConf*=viDecay;
+viPitch=viPeriod>0?srate/viPeriod:0;
+viVoice=viConf*min(1,viLP/max(1e-9,viP)*3);
+viBreathTarget=min(1,max(0,(viHP/max(1e-9,viP)-.18)*2))*(1-viVoice)*min(1,viP/.00003);
+viBreath+=viK*(viBreathTarget-viBreath);
+viProxTarget=viVoice*min(1,max(0,(viLP/max(1e-9,viP)-.55)*3));
+viProx+=viSlow*(viProxTarget-viProx);
+viBalance+=viSlow*(min(1,max(0,(viHP/max(1e-9,viP)-.12)*3))-viBalance);
+// Bounded parallel correction; no gain riding, no extra delay.
+viLowL=viPL.lp(l,viLowK); viLowR=viPR.lp(r,viLowK);
+l-=.12*viProx*viLowL; r-=.12*viProx*viLowR;
+// Natural breaths are not a target of Noise Control. No separate breath attenuation.
+viNR+=viK*((nr_count>0?nr_sum/nr_count:0)-viNR);
+
+// Adaptive relative spectral prominence, stereo linked, zero added delay.
+// Parallel bandpass subtraction; bounded aggregate depth and transient guard.
+ri=0; rb=rbbase; corrL=0; corrR=0; resHighSum=0; resclock+=1; resupdate=resclock>=resstep; resprevsum=ressum;
+respower=(l*l+r*r)*.5;
+resfast=smooth(respower,resfast,a3,a20); resslow=smooth(respower,resslow,a40,a80);
+resguard=1-.75*min(1,max(0,(resfast/max(1e-12,resslow)-1.5)/3));
+loop(40,
+ yl=rb[0]*l+rb[3]; rb[3]=-rb[2]*yl+rb[4]; rb[4]=-rb[0]*l-rb[5]*yl;
+ yr=rb[0]*r+rb[6]; rb[6]=-rb[2]*yr+rb[7]; rb[7]=-rb[0]*r-rb[5]*yr;
+ resp=(yl*yl+yr*yr)*.5; rb[8]=resp+(resp>rb[8]?a20:a80)*(rb[8]-resp);
+ rb[9]=yl; rb[10]=yr; ri>=2 && ri<38 ? (corrL+=rb[11]*yl; corrR+=rb[11]*yr; rb[1]>=3500 ? resHighSum+=rb[11];); ri+=1; rb+=16;
+);
+resupdate ? (
+ resclock=0; ri=2; ressum=0;
+ loop(36,
+ rb=rbbase+ri*16; rf=rb[1];
+ // Near neighbors protect broad formants; distant neighbors estimate envelope.
+ nearp=max(1e-12,(rb[-8]+rb[24])*.5);
+ farp=max(1e-12,(rb[-24]+rb[40])*.5);
+ refp=max(nearp*.8,farp*.65);
+ prominence=rb[8]>refp*2.511886?4.342944819*log(rb[8]/refp):0;
+ narrowness=prominence>4 && rb[8]>nearp*1.584893?4.342944819*log(rb[8]/nearp):0;
+ // Conservative low-frequency and air protection; no claim of pitch tracking.
+ maxcut=rf<350?1.5:rf<800?3:rf<1800?3.5:rf<4500?4:rf<8000?3:1.5;
+ depth=maxcut*min(1,max(0,(prominence-4)/10))*min(1,max(0,(narrowness-2)/6));
+ // Persistence rejects brief articulation peaks; broad formants remain protected by neighbors.
+ resactive=rb[8]>max(1e-10,resslow*.0005) && prominence>5 && narrowness>3;
+ rb[15]=resactive?min(1,rb[15]+resstep/(srate*.035)):max(0,rb[15]-resstep/(srate*.020));
+ // Harmonic protection scales with detector bandwidth and confidence. Above ~2.5k
+ // pitch resolution is too coarse, so do not blanket-protect the whole upper band.
+ harmonic=viPitch>0?rf/viPitch:0;
+ harmonicdist=abs(harmonic-floor(harmonic+.5));
+ harmwidth=min(.42,max(.10,rf/(14*max(65,viPitch))));
+ harmonicguard=1-.88*viVoice*max(0,1-harmonicdist/harmwidth)*max(0,min(1,(3600-rf)/1800));
+ want=(depth>0?1-db(-depth):0)*resguard*harmonicguard*(1-.65*min(1,viNR))*rb[15];
+ !resactive ? want=0;
+ // Slower low-band attack and release, faster upper-mid response.
+ rise=rb[12]; // identical timing in LIVE and HQ
+ fall=rb[13];
+ rb[11]=smooth(want,rb[11],fall,rise); ressum+=rb[11]; ri+=1;
+ );
+);
+// Weights are accumulated on control ticks, correction in the filter pass.
+// One-sample control update lag; conservatively cap using preceding sum as well.
+// Bound summed filter weights to prevent overlapping cuts from hollowing speech.
+reslimit=min(1,.48/max(.48,max(ressum,resprevsum)))*(1-.25*viBreath);
+l-=corrL*reslimit; r-=corrR*reslimit;
+// Share a conservative coefficient budget across overlapping upper bands.
+// Not an exact frequency response or dB cap.
+resEssOverlap=min(.28,resHighSum*reslimit);
+// 1073-inspired transformer/amplifier color; HQ ADAA reduces aliasing.
+il=ironL.lp(l,kflux); ir=ironR.lp(r,kflux);
+ l+=ironColorL.magnetic(il,2.8,.15,.018,1,0.8)-il; r+=ironColorR.magnetic(ir,2.8,.15,.018,1,0.8)-ir;
+ l=preL.preamp21(l,viBalance); r=preR.preamp21(r,viBalance);
+// BA283 output driver proxy, mild asymmetric second stage.
+l=driverL.calibrated(l,1.2,.055,.025,1,0.7); r=driverR.calibrated(r,1.2,.055,.025,1,0.7);
+outFluxL=outIronL.lp(l,k180); outFluxR=outIronR.lp(r,k180); l+=outColorL.magnetic(outFluxL,2.1,.09,.012,1,.8)-outFluxL; r+=outColorR.magnetic(outFluxR,2.1,.09,.012,1,.8)-outFluxR; l-=dcL.lp(l,dcK); r-=dcR.lp(r,dcK);
+// FET: linked feedback plus bounded gain-normalized feed-forward. Same static knee.
+scL=fbL-.45*scLowL.lp(fbL,k180); scR=fbR-.45*scLowR.lp(fbR,k180);
+fetInput=max(abs(l),abs(r)); fetPeak=max(abs(scL),abs(scR));
+fetDetector=max(fetPeak,.20*fetInput*gr1+.80*fetPeak);
+e1=smooth(fetDetector,e1,aFast,a65);
+fetMemory=smooth(1-gr1,fetMemory,a250,a500);
+fetSustain=smooth(1-gr1,fetSustain,a500,a80);
+fetRel=aFetShort+(aFetLong-aFetShort)*min(1,fetMemory*1.5+fetSustain*2.1);
+compTick+=1; compTick>=compStep ? (compTick=0; target1=max(.5,knee(e1,.20,4,4,knee1low)^4););
+gr1=smooth(target1,gr1,fetRel,aFast);
+l=fetL.calibrated(l*gr1,2.2,.17+.20*(1-gr1),.025,1,0.85); r=fetR.calibrated(r*gr1,2.2,.17+.20*(1-gr1),.025,1,0.85);
+l-=fdL.lp(l,dcK); r-=fdR.lp(r,dcK); fbL=l; fbR=r;
+// Fixed FET output makeup, not an automatic gain controller.
+l*=fettrim; r*=fettrim;
+// Optical: distinct illumination/recovery paths and sustained exposure memory.
+e2=smooth((l*l+r*r)*.5,e2,a10,a250);
+compTick==0 ? target2=max(.63,knee(sqrt(e2),.085,2.5,6,knee2low));
+optfast=smooth(target2,optfast,optRelease,a10); optslow=smooth(target2,optslow,optMid,a20); optdeep=smooth(target2,optdeep,optLong,a250);
+mem=smooth(1-target2,mem,a500,a250); optExposure=smooth(1-target2,optExposure,a2s,a150);
+weight=min(.80,.10+mem*1.85+optExposure*.55+.06*viVoice);
+optDeepWeight=min(.65,optExposure*1.6);
+gr2=optfast*(1-weight)+weight*(optslow*(1-optDeepWeight)+optdeep*optDeepWeight);
+l=opL.calibrated(l*gr2*1.25,1.7,.085,.16+.10*(1-gr2),1,0.75); r=opR.calibrated(r*gr2*1.25,1.7,.085,.16+.10*(1-gr2),1,0.75);
+// 12BH7A cathode follower proxy: low drive, predominantly linear.
+l=followL.calibrated(l,1.1,.035,.018,1,0.7); r=followR.calibrated(r,1.1,.035,.018,1,0.7);
+l-=odL.lp(l,dcK); r-=odR.lp(r,dcK);
+// VO-specific presence correction, then passive network and fixed recovery gain.
+l=pl1.filt(pl4.filt(l)); r=pr1.filt(pr4.filt(r));
+pulHiL=pl3.filt(l); pulHiR=pr3.filt(r);
+// RLC bypass current proxy is proportional to the normalized output minus input.
+cl=3*(pulHiL-l); cr=3*(pulHiR-r);
+l=paL.filt(pulHiL+coreL.corecolor(cl,1)); r=paR.filt(pulHiR+coreR.corecolor(cr,1));
+// Behavioral tube recovery stage; fixed unity small-signal gain, no gain riding.
+tlres=eqtL.eqtube(l,1); trres=eqtR.eqtube(r,1);
+l+=tlres-eqdcL.lp(tlres,dcK); r+=trres-eqdcR.lp(trres,dcK);
+// Output transformer low-band flux proxy; small residual only, DC removed on residual.
+pulFL=pulIronL.lp(l,pulfluxk); pulFR=pulIronR.lp(r,pulfluxk);
+pulRL=pulOutL.magnetic(pulFL,2.1,.055,.009,1,.8)-pulFL;
+pulRR=pulOutR.magnetic(pulFR,2.1,.055,.009,1,.8)-pulFR;
+l+=pulRL-pulDC_L.lp(pulRL,dcK); r+=pulRR-pulDC_R.lp(pulRR,dcK);
+// Definition: bounded articulation contrast; no air/presence EQ duplication.
+dp=(l*l+r*r)*.5;
+df=smooth(dp,df,aDefFast,a20); dslo=smooth(dp,dslo,a40,a80);
+guard=min(1,max(0,(env/max(.001,floorenv*3)-1)*.5));
+abs(bright)>0.00001 || abs(defgain-1)>0.0000001 ? (
+ contrast=min(1,max(0,(df-dslo*1.15)/max(1e-12,df)*1.65));
+ articulate=contrast*guard*(1-.70*viBreath)*(1-.45*viNR)*(.65+.35*viVoice);
+ dg=1+(bright/100)*.12*articulate*gr1*gr2;
+ defgain=smooth(dg,defgain,aDefRelease,aDefAttack);
+ l*=defgain; r*=defgain;
+) : defgain=1;
+ // Three-band conditional de-esser: independent detection, shared bounded budget.
+ // Normalized spectral excess, not an absolute loudness target. No broadband gain reduction.
+ sL=essL.filt(l); sR=essR.filt(r); shL=essHiL.filt(l); shR=essHiR.filt(r);
+ slL=essLoL.filt(l); slR=essLoR.filt(r); ebL=essBodyL.filt(l); ebR=essBodyR.filt(r);
+ se=smooth((sL*sL+sR*sR)*.5,se,essEnergyAttack,essEnergyRelease);
+ she=smooth((shL*shL+shR*shR)*.5,she,essEnergyAttack,essEnergyRelease);
+ essloE=smooth((slL*slL+slR*slR)*.5,essloE,essEnergyAttack,essEnergyRelease);
+ essBodyE=smooth((ebL*ebL+ebR*ebR)*.5,essBodyE,essEnergyAttack,essEnergyRelease);
+ fe=smooth((l*l+r*r)*.5,fe,essEnergyAttack,essEnergyRelease);
+ essTotal=essloE+se+she; essMax=max(essloE,max(se,she));
+ // Require high-band dominance over body as well as signal energy. Lower band
+ // needs stronger evidence to avoid reducing presence of normal voiced speech.
+ essGate=fe>1e-8?min(1,max(0,(essMax/max(1e-12,fe)-.10)/.24))*min(1,max(0,(essTotal/max(1e-12,essBodyE)-.65)/2)):0;
+ essGate*=1-.4*min(1,viNR);
+ essWantLo=.48*essGate*min(1,max(0,(essloE/max(1e-12,essMax)-.35)/.65))*min(1,max(0,(essloE/max(1e-12,fe)-.16)/.24));
+ essWantMid=.58*essGate*min(1,max(0,(se/max(1e-12,essMax)-.35)/.65));
+ essWantHi=.58*essGate*min(1,max(0,(she/max(1e-12,essMax)-.35)/.65));
+ essBudget=min(1,.68/max(.68,essWantLo+essWantMid+essWantHi));
+ essGainLo=smooth(essWantLo*essBudget,essGainLo,essAttack,essRelease);
+ essGainMid=smooth(essWantMid*essBudget,essGainMid,essAttack,essRelease);
+ essGainHi=smooth(essWantHi*essBudget,essGainHi,essAttack,essRelease);
+ essAllowed=max(.40,.68-resEssOverlap);
+ essBudget=min(1,essAllowed/max(essAllowed,essGainLo+essGainMid+essGainHi));
+ ds=(essGainLo+essGainMid+essGainHi)*essBudget;
+ l-=essBudget*(essGainLo*slL+essGainMid*sL+essGainHi*shL);
+ r-=essBudget*(essGainLo*slR+essGainMid*sR+essGainHi*shR);
+ // Fixed output headroom: -4 dB balances fixed FET +2 dB and optical +1.94 dB.
+ // No automatic gain riding; LIVE -6 dBFS, HQ -3 dBFS sample ceiling.
+ l*=fixedtrim; r*=fixedtrim;
+ pkLimit=max(abs(l),abs(r));
+ mode ? (
+ // Skip fractional FIR only if a conservative history bound proves no limiting.
+ tpGuard=max(pkLimit,tpGuard*.96); tpActive=tpGuard>tpGate;
+ tpA=tp11L.tp11(l,tpActive); tpB=tp11R.tp11(r,tpActive);
+ pkLimit=max(pkLimit,max(tpA,tpB)); need=min(1,tpCeiling/max(tpCeiling,pkLimit));
+ oldl=dlbuf[li];oldr=drbuf[li];dlbuf[li]=l;drbuf[li]=r;li=(li+1)%look;
+ need<1 ? (limtarget=min(limtarget,need);hold=look+16;) : hold>0 ? (hold-=1;) : limtarget=1;
+ limStress=smooth(1-lim,limStress,a250,a40);
+ lim=smooth(limtarget,lim,aLimRelFast+(aLimRelSlow-aLimRelFast)*min(1,limStress*4),aLimAttack);
+ l=oldl;r=oldr;
+ ) : (
+ need=min(1,liveCeiling/max(liveCeiling,pkLimit));
+ limStress=smooth(1-lim,limStress,a250,a40);
+ lim=min(need,smooth(1,lim,aLimRelFast+(aLimRelSlow-aLimRelFast)*min(1,limStress*4),aLimAttack));
+ );
+ limitCeil=mode?ceiling:liveCeiling;
+ limout=min(lim,limitCeil/max(limitCeil,max(abs(l),abs(r))));spl0=l*limout;spl1=r*limout;
+ // Bridge the freshly reset HQ pipeline with aligned dry audio at fixed trim.
+ // Only MIX is bridged; DELTA and DRY keep their existing semantics.
+ modeSwitch ? (
+  bridgeidx=(monpos+40000-pdc_delay)%40000;
+  bridgeL=drybase[bridgeidx]*fixedtrim; bridgeR=dryright[bridgeidx]*fixedtrim;
+  bridgeGain=min(1,limitCeil/max(limitCeil,max(abs(bridgeL),abs(bridgeR))));
+  bridgeL*=bridgeGain; bridgeR*=bridgeGain;
+  switchMix=mode ? min(1,max(0,(switchAge-switchWarm)/switchFade)) : 1;
+  switchMix=switchMix*switchMix*(3-2*switchMix);
+  spl0=bridgeL+(spl0-bridgeL)*switchMix; spl1=bridgeR+(spl1-bridgeR)*switchMix;
+  entryMix=min(1,switchAge/switchEntry); entryMix=entryMix*entryMix*(3-2*entryMix);
+  spl0=switchFromL+(spl0-switchFromL)*entryMix; spl1=switchFromR+(spl1-switchFromR)*entryMix;
+  bridgeGain=min(1,limitCeil/max(limitCeil,max(abs(spl0),abs(spl1)))); spl0*=bridgeGain; spl1*=bridgeGain;
+  switchAge+=1; switchAge>=max(switchEntry,switchWarm+switchFade) ? modeSwitch=0;
+ );
+ lastMixL=spl0; lastMixR=spl1;
+
+ mididx=(monpos+40000-(mode?look:0))%40000; dryidx=(monpos+40000-pdc_delay)%40000;
+ slider6==1 ? (spl0=restbase[mididx]; spl1=restright[mididx];) : slider6==2 ? (spl0=drybase[dryidx]; spl1=dryright[dryidx];);
+ viSamplePeak=max(max(abs(spl0),abs(spl1)),viSamplePeak*a500);
+ meterpower=smooth((spl0*spl0+spl1*spl1)*.5,meterpower,metercoef,metercoef);
+ monpos=(monpos+1)%40000;
+@gfx 690 270
+// Palette B: Dark Navy + Cyan / White
+bg_r = 0.05; bg_g = 0.08; bg_b = 0.14;
+panel_r = 0.08; panel_g = 0.13; panel_b = 0.22;
+border_r = 0.16; border_g = 0.26; border_b = 0.40;
+cyan_r = 0.12; cyan_g = 0.82; cyan_b = 0.98;
+track_r = 0.14; track_g = 0.21; track_b = 0.31;
+txt_r = 0.94; txt_g = 0.97; txt_b = 1.00;
+sub_r = 0.56; sub_g = 0.68; sub_b = 0.82;
+
+gfx_set(bg_r, bg_g, bg_b, 1);
+gfx_rect(0, 0, gfx_w, gfx_h);
+
+// Header bar
+gfx_set(panel_r, panel_g, panel_b, 1);
+gfx_rect(14, 14, gfx_w - 28, 36);
+gfx_set(border_r, border_g, border_b, 1);
+gfx_rect(14, 14, gfx_w - 28, 36, 0);
+
+gfx_setfont(1, "Arial", 15, 'b');
+gfx_set(txt_r, txt_g, txt_b, 1);
+gfx_x = 26; gfx_y = 17;
+gfx_drawstr("BABY ONE");
+
+gfx_setfont(1, "Arial", 11, 0);
+gfx_set(sub_r, sub_g, sub_b, 1);
+gfx_x = 26; gfx_y = 34;
+gfx_drawstr("귀찮을 때 쓰면 좋은 플러그인");
+
+// Knob card geometry
+card_w = (gfx_w - 60) / 3;
+card_h = gfx_h - 110;
+c1_x = 14;
+c2_x = 14 + card_w + 16;
+c3_x = c2_x + card_w + 16;
+card_y = 64;
+
+knob_r = 38;
+k1_cx = c1_x + card_w * 0.5;
+k1_cy = card_y + card_h * 0.46;
+k2_cx = c2_x + card_w * 0.5;
+k2_cy = card_y + card_h * 0.46;
+k3_cx=c3_x+card_w*.5; k3_cy=k2_cy;
+
+// Mouse handling (drag + double-click reset)
+lmb_down = (mouse_cap & 1) == 1;
+now_t = time_precise();
+
+lmb_down && !prev_lmb ? (
+  
+
+  // Check Knob 1 hit
+  d1 = sqrt((mouse_x - k1_cx)^2 + (mouse_y - k1_cy)^2);
+  // Check Knob 2 hit
+  d2 = sqrt((mouse_x - k2_cx)^2 + (mouse_y - k2_cy)^2);
+
+  d3=sqrt((mouse_x-k3_cx)^2+(mouse_y-k3_cy)^2);
+  d3 <= knob_r+14 ? (last3>0 && now_t-last3<.35 ? (slider5=0; sliderchange(16); drag_knob=0;) : (drag_knob=3; drag_start_y=mouse_y; drag_start_val=slider5;); last3=now_t;) : d1 <= knob_r + 14 ? (
+    last1>0 && now_t-last1 < 0.35 ? (
+      slider1 = 50;
+      sliderchange(1);
+      drag_knob = 0;
+    ) : (
+      drag_knob = 1;
+      drag_start_y = mouse_y;
+      drag_start_val = slider1;
+    ); last1=now_t;
+  ) : d2 <= knob_r + 14 ? (
+    last2>0 && now_t-last2 < 0.35 ? (
+      slider2 = 0;
+      sliderchange(2);
+      drag_knob = 0;
+    ) : (
+      drag_knob = 2;
+      drag_start_y = mouse_y;
+      drag_start_val = slider2;
+    ); last2=now_t;
+  );
+);
+
+!lmb_down ? (
+  drag_knob = 0;
+);
+
+drag_knob == 1 && lmb_down ? (
+  delta_y = drag_start_y - mouse_y;
+  new_v = drag_start_val + delta_y * 0.6;
+  new_v = max(0, min(100, floor(new_v * 2 + 0.5) / 2));
+  new_v != slider1 ? (slider1=new_v; sliderchange(1););
+);
+
+drag_knob == 2 && lmb_down ? (
+  delta_y = drag_start_y - mouse_y;
+  new_v = drag_start_val + delta_y * 1.2;
+  new_v = max(-100, min(100, floor(new_v + 0.5)));
+  new_v != slider2 ? (slider2=new_v; sliderchange(2););
+);
+
+drag_knob==3 && lmb_down ? (new_v=max(0,min(100,floor(drag_start_val+(drag_start_y-mouse_y)*.6+.5))); new_v!=slider5 ? (slider5=new_v; sliderchange(16);););
+prev_lmb = lmb_down;
+
+// Draw Card 1: Noise Control
+gfx_set(panel_r, panel_g, panel_b, 1);
+gfx_rect(c1_x, card_y, card_w, card_h);
+gfx_set(border_r, border_g, border_b, 1);
+gfx_rect(c1_x, card_y, card_w, card_h, 0);
+
+gfx_setfont(1, "Arial", 13, 'b');
+gfx_set(txt_r, txt_g, txt_b, 1);
+#label1 = "잡음 억제";
+gfx_measurestr(#label1, lw1, lh1);
+gfx_x = c1_x + (card_w - lw1) * 0.5;
+gfx_y = card_y + 14;
+gfx_drawstr(#label1);
+
+// Knob 1 arc & indicator (-135 deg to +135 deg)
+start_ang = 2.35619449;   // 135 deg in rad
+span_ang  = 4.71238898;   // 270 deg in rad
+norm1 = slider1 / 100;
+cur_ang1 = start_ang + norm1 * span_ang;
+
+gfx_set(track_r, track_g, track_b, 1);
+gfx_arc(k1_cx, k1_cy, knob_r + 6, start_ang+$pi/2, start_ang + span_ang+$pi/2, 1);
+
+norm1 > 0 ? (
+  gfx_set(cyan_r, cyan_g, cyan_b, 1);
+  gfx_arc(k1_cx, k1_cy, knob_r + 6, start_ang+$pi/2, cur_ang1+$pi/2, 1);
+);
+
+gfx_set(0.10, 0.16, 0.27, 1);
+gfx_circle(k1_cx, k1_cy, knob_r, 1, 1);
+gfx_set(border_r, border_g, border_b, 1);
+gfx_circle(k1_cx, k1_cy, knob_r, 0, 1);
+
+px1 = k1_cx + cos(cur_ang1) * (knob_r - 5);
+py1 = k1_cy + sin(cur_ang1) * (knob_r - 5);
+gfx_set(txt_r, txt_g, txt_b, 1);
+gfx_line(k1_cx, k1_cy, px1, py1, 1);
+
+// Readout 1
+gfx_setfont(1, "Arial", 16, 'b');
+gfx_set(cyan_r, cyan_g, cyan_b, 1);
+sprintf(#val1, "%.1f %%", slider1);
+gfx_measurestr(#val1, vw1, vh1);
+gfx_x = c1_x + (card_w - vw1) * 0.5;
+gfx_y = card_y + card_h - 32;
+gfx_drawstr(#val1);
+
+// Draw Card 2: Brightness
+gfx_set(panel_r, panel_g, panel_b, 1);
+gfx_rect(c2_x, card_y, card_w, card_h);
+gfx_set(border_r, border_g, border_b, 1);
+gfx_rect(c2_x, card_y, card_w, card_h, 0);
+
+gfx_setfont(1, "Arial", 13, 'b');
+gfx_set(txt_r, txt_g, txt_b, 1);
+#label2 = "선명도";
+gfx_measurestr(#label2, lw2, lh2);
+gfx_x = c2_x + (card_w - lw2) * 0.5;
+gfx_y = card_y + 14;
+gfx_drawstr(#label2);
+
+norm2 = (slider2 + 100) / 200;
+cur_ang2 = start_ang + norm2 * span_ang;
+zero_ang2 = start_ang + 0.5 * span_ang;
+
+gfx_set(track_r, track_g, track_b, 1);
+gfx_arc(k2_cx, k2_cy, knob_r + 6, start_ang+$pi/2, start_ang + span_ang+$pi/2, 1);
+
+gfx_set(cyan_r, cyan_g, cyan_b, 1);
+norm2 >= 0.5 ? (
+  gfx_arc(k2_cx, k2_cy, knob_r + 6, zero_ang2+$pi/2, cur_ang2+$pi/2, 1);
+) : (
+  gfx_arc(k2_cx, k2_cy, knob_r + 6, cur_ang2+$pi/2, zero_ang2+$pi/2, 1);
+);
+
+gfx_set(0.10, 0.16, 0.27, 1);
+gfx_circle(k2_cx, k2_cy, knob_r, 1, 1);
+gfx_set(border_r, border_g, border_b, 1);
+gfx_circle(k2_cx, k2_cy, knob_r, 0, 1);
+
+px2 = k2_cx + cos(cur_ang2) * (knob_r - 5);
+py2 = k2_cy + sin(cur_ang2) * (knob_r - 5);
+gfx_set(txt_r, txt_g, txt_b, 1);
+gfx_line(k2_cx, k2_cy, px2, py2, 1);
+
+// Readout 2
+gfx_setfont(1, "Arial", 16, 'b');
+gfx_set(cyan_r, cyan_g, cyan_b, 1);
+slider2 > 0 ? sprintf(#val2, "+%.0f %%", slider2) : sprintf(#val2, "%.0f %%", slider2);
+gfx_measurestr(#val2, vw2, vh2);
+gfx_x = c2_x + (card_w - vw2) * 0.5;
+gfx_y = card_y + card_h - 32;
+gfx_drawstr(#val2);
+
+// Draw Card 3: Lip Noise
+gfx_set(panel_r, panel_g, panel_b, 1);
+gfx_rect(c3_x, card_y, card_w, card_h);
+gfx_set(border_r, border_g, border_b, 1);
+gfx_rect(c3_x, card_y, card_w, card_h, 0);
+
+gfx_setfont(1, "Arial", 13, 'b');
+gfx_set(txt_r, txt_g, txt_b, 1);
+#label3 = "침소리 억제";
+gfx_measurestr(#label3, lw3, lh3);
+gfx_x = c3_x + (card_w - lw3) * 0.5;
+gfx_y = card_y + 14;
+gfx_drawstr(#label3);
+
+// Knob 1 arc & indicator (-135 deg to +135 deg)
+start_ang = 2.35619449;   // 135 deg in rad
+span_ang  = 4.71238898;   // 270 deg in rad
+norm3 = slider5 / 100;
+cur_ang3 = start_ang + norm3 * span_ang;
+
+gfx_set(track_r, track_g, track_b, 1);
+gfx_arc(k3_cx, k3_cy, knob_r + 6, start_ang+$pi/2, start_ang + span_ang+$pi/2, 1);
+
+norm3 > 0 ? (
+  gfx_set(cyan_r, cyan_g, cyan_b, 1);
+  gfx_arc(k3_cx, k3_cy, knob_r + 6, start_ang+$pi/2, cur_ang3+$pi/2, 1);
+);
+
+gfx_set(0.10, 0.16, 0.27, 1);
+gfx_circle(k3_cx, k3_cy, knob_r, 1, 1);
+gfx_set(border_r, border_g, border_b, 1);
+gfx_circle(k3_cx, k3_cy, knob_r, 0, 1);
+
+px3 = k3_cx + cos(cur_ang3) * (knob_r - 5);
+py3 = k3_cy + sin(cur_ang3) * (knob_r - 5);
+gfx_set(txt_r, txt_g, txt_b, 1);
+gfx_line(k3_cx, k3_cy, px3, py3, 1);
+
+// Readout 1
+gfx_setfont(1, "Arial", 16, 'b');
+gfx_set(cyan_r, cyan_g, cyan_b, 1);
+sprintf(#val3, "%.1f %%", slider5);
+gfx_measurestr(#val3, vw3, vh3);
+gfx_x = c3_x + (card_w - vw3) * 0.5;
+gfx_y = card_y + card_h - 32;
+gfx_drawstr(#val3);
+
+// Mode switch
+gfx_set(0.12,0.22,0.32,1); gfx_rect(14,gfx_h-36,145,25);
+gfx_setfont(1,"Arial",13,'b'); gfx_set(0.8,0.95,1,1);
+slider3 ? (#mode_label="HEAVY";) : (#mode_label="LIGHT";);
+gfx_measurestr(#mode_label,mode_label_w,mode_label_h); gfx_x=14+(145-mode_label_w)*.5; gfx_y=gfx_h-36+(25-mode_label_h)*.5; gfx_drawstr(#mode_label);
+lmb_down && !mode_prev && mouse_y>gfx_h-36 && mouse_x<159 && mouse_x>14 ? (slider3=1-slider3; sliderchange(4);); mode_prev=lmb_down;
+learn_btn_w=136; learn_btn_x=gfx_w-14-learn_btn_w;
+gfx_set(0.12,0.22,0.32,1); gfx_rect(learn_btn_x,gfx_h-36,learn_btn_w,25);
+gfx_setfont(1,"Arial",13,0); gfx_set(0.8,0.95,1,1);
+slider4 ? (#learn_label="잡음 학습 멈추기";) : (#learn_label="잡음 학습";);
+gfx_measurestr(#learn_label,learn_label_w,learn_label_h); gfx_x=learn_btn_x+(learn_btn_w-learn_label_w)*.5; gfx_y=gfx_h-36+(25-learn_label_h)*.5; gfx_drawstr(#learn_label);
+lmb_down && !learn_prev && mouse_y>gfx_h-36 && mouse_x>learn_btn_x && mouse_x<gfx_w-14 ? (slider4=1-slider4; sliderchange(8);); learn_prev=lmb_down;
+gfx_setfont(1,"Arial",12); gfx_x=170; gfx_y=gfx_h-31; sprintf(#status,"GR %.1f | NR %.1f",-20*log(max(0.001,gr1*gr2))/log(10),-20*log(max(0.001,gate*(1-nr_sum/max(1,nr_count))))/log(10)); gfx_drawstr(#status); gfx_x=330; gfx_y=gfx_h-31; slider6==1 ? sprintf(#mon,"DELTA | RMS %.1f",10*log(max(1e-12,meterpower))/log(10)) : slider6==2 ? sprintf(#mon,"DRY | RMS %.1f",10*log(max(1e-12,meterpower))/log(10)) : sprintf(#mon,"MIX | RMS %.1f",10*log(max(1e-12,meterpower))/log(10)); gfx_drawstr(#mon); lmb_down && !monprev && mouse_y>gfx_h-36 && mouse_x>=330 && mouse_x<learn_btn_x ? (slider6=(slider6+1)%3; sliderchange(32);); monprev=lmb_down;
+
+ gfx_setfont(1,"Arial",11); gfx_y=26; slider4!=learning ? (#learnstatus="PENDING AUDIO";) : learning ? (learnwait>0 ? (#learnstatus="LEARN WAIT";) : sprintf(#learnstatus,"NR %.2fs / SKIP %d",max(leftnr.candidateframes,rightnr.candidateframes)*H/srate,max(leftnr.learnskip,rightnr.learnskip));) : learnfailed ? (#learnstatus="LEARN FAILED / RETRY";) : profilelocked && profilesrate!=srate ? (#learnstatus="RATE CHANGED / RELEARN";) : profilelocked ? (#learnstatus="PROFILE LOCKED";) : (sprintf(#learnstatus,"AUTO %d frames",max(leftnr.autoframes,rightnr.autoframes));); gfx_measurestr(#learnstatus,learnstatus_w,learnstatus_h); gfx_x=gfx_w-26-learnstatus_w; gfx_drawstr(#learnstatus);

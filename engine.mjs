@@ -104,7 +104,19 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
     /^slider4:.*learn noise/im.test(source);
   const hasCandidates =
     supportsNoise && /\bcandidateframes\b/i.test(sections.sample);
-  if (fast) low = new Float64Array(hasCandidates ? 327680 : 131072);
+  if (fast) {
+    // Cover extended lookahead rings without growing the buffer for small FX.
+    // Larger or computed addresses still use the sparse page fallback.
+    let size = hasCandidates ? 327680 : 131072;
+    for (const match of (sections.init || '').matchAll(
+      /\b\w+\s*=\s*(\d{6})\s*;/g,
+    )) {
+      const base = Number(match[1]);
+      if (base >= size && base < 524288)
+        size = Math.min(524288, Math.ceil((base + 32768) / 32768) * 32768);
+    }
+    low = new Float64Array(size);
+  }
   function checkBanks() {
     if (
       !supportsNoise ||
