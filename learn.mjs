@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=17';
+import { compile } from './engine.mjs?v=18';
 export function learn({ src, values, left, right, rate }, report = () => {}) {
   const fx = compile(src, rate, true, { ...values, slider4: 0 });
   if (!fx.supportsNoise || !left.length || left.length !== right.length)

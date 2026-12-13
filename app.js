@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=17';
+import { panel } from './gfx.mjs?v=18';
 const panels = new WeakMap();
 let snapshots = [];
 function packetAt(frame) {
@@ -20,8 +20,8 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { wavRate, fill, readWav } from './pcm.mjs?v=17';
-import { compile } from './engine.mjs?v=17';
+import { wavRate, fill, readWav } from './pcm.mjs?v=18';
+import { compile } from './engine.mjs?v=18';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -377,7 +377,7 @@ function train(plugin) {
   }
   invalidate();
   try {
-    const worker = new Worker('./learn.mjs?v=17', { type: 'module' });
+    const worker = new Worker('./learn.mjs?v=18', { type: 'module' });
     training = { worker, plugin };
     plugin.values.slider4 = 1;
     status(range + ' · 원음 학습 중…');
@@ -430,7 +430,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=17', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=18', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       const bits = Number($('bits').value),
@@ -654,42 +654,32 @@ function draw() {
     row.append(title, toggle, remove);
     card.append(row);
     if (plugin.supportsNoise) {
-      const note = document.createElement('p'),
-        learn = document.createElement('button'),
-        clear = document.createElement('button'),
-        actions = document.createElement('div');
-      actions.className = 'row';
-      note.textContent = plugin.profile
-        ? '학습 완료 · ' +
-          plugin.learnedRange +
-          (plugin.values.slider3
-            ? ' · HQ'
-            : plugin.liveNoise
-              ? ' · Live'
-              : ' · Live에서는 적용 안 됨')
-        : plugin.liveNoise
-          ? '소음만 선택하세요. 현재 모드에서 학습하고 Live와 HQ에 함께 적용합니다.'
-          : '소음만 선택하면 원음으로 학습 후 HQ로 자동 적용됩니다.';
-      learn.textContent =
-        training?.plugin === plugin ? '학습 취소' : '선택 구간 학습';
-      learn.disabled = plugin.off || (!!training && training.plugin !== plugin);
-      learn.onclick = () => {
-        if (training) {
-          endTraining();
+      const note = document.createElement('p');
+      note.textContent =
+        training?.plugin === plugin
+          ? '노이즈 학습 중'
+          : plugin.profile
+            ? '학습 완료 · ' +
+              plugin.learnedRange +
+              (plugin.values.slider3
+                ? ' · HQ'
+                : plugin.liveNoise
+                  ? ' · Live'
+                  : ' · Live에서는 적용 안 됨')
+            : '소음 구간을 선택하고 플러그인의 LEARN NR을 누르세요.';
+      card.append(note);
+      if (plugin.profile) {
+        const clear = document.createElement('button');
+        clear.textContent = '학습 초기화';
+        clear.disabled = !!training;
+        clear.onclick = () => {
+          delete plugin.profile;
+          delete plugin.learnedRange;
           draw();
           render();
-        } else train(plugin);
-      };
-      clear.textContent = '학습 초기화';
-      clear.disabled = !plugin.profile || !!training;
-      clear.onclick = () => {
-        delete plugin.profile;
-        delete plugin.learnedRange;
-        draw();
-        render();
-      };
-      actions.append(learn, clear);
-      card.append(note, actions);
+        };
+        card.append(clear);
+      }
     } else if (plugin.hasSerialize) {
       const note = document.createElement('small');
       note.textContent = '플러그인 내부 상태는 저장하거나 복원하지 않습니다.';
@@ -749,6 +739,7 @@ function draw() {
       summary.hidden = true;
     }
     for (const s of plugin.sliders) {
+      if (plugin.supportsNoise && s.key === 'slider4') continue;
       const label = document.createElement('label'),
         range = document.createElement('input'),
         value = document.createElement('output');
