@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=15';
+import { compile } from './engine.mjs?v=16';
 
 // Only the interpreter invokes these canvas operations. Audio state lives
 // in the worker, so display code cannot directly modify its sample buffers.
@@ -95,7 +95,17 @@ export function panel(plugin, changed, fallback, rate = 48000) {
         { ...input, gfx_x: 0, gfx_y: 0 },
         plugin.values,
         plugin.supportsNoise
-          ? { ...meters, profilelocked: Number(!!plugin.profile) }
+          ? {
+              ...meters,
+              profilelocked: Number(!!plugin.profile),
+              profilesrate: plugin.profile?.profilesrate ?? rate,
+              ...(plugin.liveNoise
+                ? {
+                    learning: plugin.values.slider4,
+                    mode: plugin.values.slider3,
+                  }
+                : {}),
+            }
           : meters,
       );
       if (

@@ -8,15 +8,17 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
     $e: Math.E,
     pi: Math.PI,
   });
-  const low = fast ? new Float64Array(131072) : null;
+  // Keep high-address band and synthesis buffers on the direct path only
+  // for the extended learner. Other effects retain the smaller allocation.
+  let low;
   const pages = new Map(),
     mem = {
       get(i) {
-        if (low && i < 131072) return low[i];
+        if (low && i < low.length) return low[i];
         return pages.get(i >>> 12)?.[i & 4095] ?? 0;
       },
       set(i, v) {
-        if (low && i < 131072) {
+        if (low && i < low.length) {
           low[i] = v;
           return;
         }
@@ -87,6 +89,9 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
     hasSerialize &&
     sections.serialize.toLowerCase().replace(/\s/g, '') === layout &&
     /^slider4:.*learn noise/im.test(source);
+  const hasCandidates =
+    supportsNoise && /\bcandidateframes\b/i.test(sections.sample);
+  if (fast) low = new Float64Array(hasCandidates ? 327680 : 131072);
   function checkBanks() {
     if (
       !supportsNoise ||
@@ -495,13 +500,13 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
         const i=Math.trunc(x+.00001);if(!(i>=0&&i<8388608))throw Error('Memory bounds');return i
       }
       function read(x){
-        const i=(x+.00001)|0;return x>=0&&x<131071?low[i]:mem.get(address(x))
+        const i=(x+.00001)|0;return x>=0&&x<low.length-1?low[i]:mem.get(address(x))
       }
       function store(x,y,op){
-        const i=x>=0&&x<131071?(x+.00001)|0:address(x)
-        const a=i<131072?low[i]:mem.get(i)
+        const i=x>=0&&x<low.length-1?(x+.00001)|0:address(x)
+        const a=i<low.length?low[i]:mem.get(i)
         const r=op===0?y:op===1?a+y:op===2?a-y:op===3?a*y:a/y
-        if(i<131072)low[i]=r
+        if(i<low.length)low[i]=r
         else mem.set(i,r)
         return r
       }
@@ -943,6 +948,13 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
   run(init);
   section = 'slider';
   run(slider);
+  // Detect the candidate-based learner by its initialized threshold and DSP
+  // contract. Older layouts count accepted frames directly and only run in HQ.
+  const candidateNoise =
+    hasCandidates && Number.isInteger(env.learnmin) && env.learnmin >= 8;
+  const minFrames = candidateNoise ? env.learnmin : 8;
+  const liveNoise =
+    candidateNoise && /\blive_profile_map\s*\(/i.test(sections.block || '');
   const meterNames =
     fast && sections.gfx
       ? [...new Set(sections.gfx.toLowerCase().match(/[a-z_][\w.]*/g))]
@@ -981,9 +993,22 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
     sliders,
     hasSerialize,
     supportsNoise,
+    candidateNoise,
+    liveNoise,
+    noiseProgress() {
+      const field = candidateNoise ? 'candidateframes' : 'frames';
+      return {
+        accepted: Math.max(get('leftnr.' + field), get('rightnr.' + field)),
+        required: minFrames,
+        wait: get('learnwait'),
+      };
+    },
     captureProfile() {
       checkBanks();
-      if (!env.profilelocked || Math.max(get(fields[1]), get(fields[2])) < 8)
+      if (
+        !env.profilelocked ||
+        Math.max(get(fields[1]), get(fields[2])) < minFrames
+      )
         throw Error(
           '배경 소음이 들리는 구간을 선택하세요. 무음은 학습할 수 없습니다.',
         );
@@ -999,7 +1024,7 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
       if (
         profile.profilesrate !== rate ||
         profile.profilelocked !== 1 ||
-        Math.max(profile[fields[1]], profile[fields[2]]) < 8 ||
+        Math.max(profile[fields[1]], profile[fields[2]]) < minFrames ||
         fields.some((k) => !Number.isFinite(profile[k])) ||
         banks.some(
           (k) =>
