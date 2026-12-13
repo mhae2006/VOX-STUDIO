@@ -846,8 +846,8 @@ function draw() {
                 : plugin.liveNoise
                   ? ' · Live'
                   : ' · Live에서는 적용 안 됨')
-            : 'LEARN NR로 원음 학습을 시작하고 STOP LEARN으로 확정하세요.';
-      card.append(note);
+            : '';
+      if (note.textContent) card.append(note);
       if (plugin.profile) {
         const clear = document.createElement('button');
         clear.textContent = '학습 초기화';
