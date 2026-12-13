@@ -79,6 +79,14 @@
         color: #102824;
         border: 0;
       }
+      #bits {
+        font: inherit;
+        color: inherit;
+        background: #1b2936;
+        border: 1px solid #405365;
+        border-radius: 8px;
+        padding: 8px;
+      }
       footer .row > * {
         flex: 1;
       }
@@ -354,6 +362,13 @@
         <div id="chain"><p>추가된 플러그인 없음</p></div>
       </section>
       <footer>
+        <div class="row" style="margin-bottom: 12px">
+          <label for="bits">WAV 형식</label>
+          <select id="bits">
+            <option value="32">32비트 Float · 정밀 저장</option>
+            <option value="24">24비트 PCM · 호환용</option>
+          </select>
+        </div>
         <div class="row">
           <button id="play" disabled>▶ 재생</button
           ><a id="save" aria-disabled="true">WAV 저장</a>
@@ -361,7 +376,7 @@
         <p id="status" role="status"></p>
         <p id="error" role="alert"></p>
       </footer>
-      <script type="module" src="./app.js?v=16"></script>
+      <script type="module" src="./app.js?v=17"></script>
     </main>
   </body>
 </html>

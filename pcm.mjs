@@ -1,23 +1,82 @@
-// Keep supported WAV rates during Web Audio decoding. Other codecs use 48 kHz.
-export function wavRate(bytes) {
+// Decode ordinary mono/stereo PCM and IEEE float WAV without browser
+// resampling or gain changes. Delegate compressed formats to Web Audio.
+function chunks(bytes) {
   const v = new DataView(bytes);
   if (
-    v.byteLength >= 12 &&
-    v.getUint32(0) === 0x52494646 &&
-    v.getUint32(8) === 0x57415645
-  ) {
-    for (let i = 12; i + 8 <= v.byteLength;) {
-      const n = v.getUint32(i + 4, true);
-      if (i + 8 + n > v.byteLength) break;
-      if (v.getUint32(i) === 0x666d7420 && n >= 16) {
-        const rate = v.getUint32(i + 12, true);
-        if ([44100, 48000, 96000].includes(rate)) return rate;
-        break;
-      }
-      i += 8 + n + (n & 1);
+    v.byteLength < 12 ||
+    v.getUint32(0) !== 0x52494646 ||
+    v.getUint32(8) !== 0x57415645
+  )
+    return {};
+  let fmt, data, size;
+  for (let i = 12; i + 8 <= v.byteLength;) {
+    const tag = v.getUint32(i),
+      n = v.getUint32(i + 4, true);
+    if (n > v.byteLength - i - 8) break;
+    if (tag === 0x666d7420 && n >= 16) fmt = i + 8;
+    if (tag === 0x64617461) {
+      data = i + 8;
+      size = n;
+    }
+    if (fmt && data) break;
+    i += 8 + n + (n & 1);
+  }
+  if (!fmt) return {};
+  const rate = v.getUint32(fmt + 4, true);
+  if (rate < 8000 || rate > 96000) return {};
+  return {
+    v,
+    rate,
+    format: v.getUint16(fmt, true),
+    channels: v.getUint16(fmt + 2, true),
+    stride: v.getUint16(fmt + 12, true),
+    bits: v.getUint16(fmt + 14, true),
+    data,
+    size,
+  };
+}
+export function wavRate(bytes) {
+  return chunks(bytes).rate ?? 48000;
+}
+export function readWav(bytes) {
+  const { v, rate, format, channels, stride, bits, data, size } = chunks(bytes);
+  if (
+    !data ||
+    !size ||
+    ![1, 2].includes(channels) ||
+    stride !== (channels * bits) / 8 ||
+    size % stride ||
+    !(
+      (format === 1 && [16, 24, 32].includes(bits)) ||
+      (format === 3 && bits === 32)
+    )
+  )
+    return null;
+  const length = size / stride;
+  if (length > 300 * rate) throw Error('5분 이하의 파일을 선택하세요.');
+  const planes = Array.from(
+    { length: channels },
+    () => new Float32Array(length),
+  );
+  for (let c = 0; c < channels; c++) {
+    const plane = planes[c];
+    for (let i = 0, p = data + c * (bits / 8); i < length; i++, p += stride) {
+      if (format === 3) {
+        plane[i] = v.getFloat32(p, true);
+        if (!Number.isFinite(plane[i])) throw Error('잘못된 WAV 샘플입니다.');
+      } else if (bits === 16) plane[i] = v.getInt16(p, true) / 32768;
+      else if (bits === 24)
+        plane[i] = (v.getUint16(p, true) + (v.getInt8(p + 2) << 16)) / 8388608;
+      else plane[i] = v.getInt32(p, true) / 2147483648;
     }
   }
-  return 48000;
+  return {
+    sampleRate: rate,
+    length,
+    duration: length / rate,
+    numberOfChannels: channels,
+    getChannelData: (c) => planes[c],
+  };
 }
 export function fill(
   buf,
@@ -32,15 +91,21 @@ export function fill(
     if (frame === end) frame = first;
     const index = packetAt(frame);
     const pcm = packets[index];
+    const floats = pcm instanceof Float32Array;
     const offset = frame - starts[index];
     const n = Math.min(
       buf.length - written,
-      pcm.byteLength / 6 - offset,
+      pcm.byteLength / (floats ? 8 : 6) - offset,
       end - frame,
       loop ? last - first - written : Infinity,
     );
     for (let c = 0; c < 2; c++) {
       const samples = channels[c];
+      if (floats) {
+        for (let i = 0, j = 2 * offset + c; i < n; i++, j += 2)
+          samples[written + i] = pcm[j];
+        continue;
+      }
       for (let i = 0, j = offset * 6 + c * 3; i < n; i++, j += 6)
         samples[written + i] =
           ((pcm[j] << 8) | (pcm[j + 1] << 16) | (pcm[j + 2] << 24)) /

@@ -1,7 +1,7 @@
-import { chain, wav, begin } from './render.mjs?v=16';
+import { chain, wav, begin } from './render.mjs?v=17';
 
 // Keep one chain alive across packets, including delay lines and @block state.
-let fx, rate, total, delay, position;
+let fx, rate, total, delay, position, bits;
 const quantum = 128;
 // Keep double precision between effects and allocate scratch space once.
 const workL = new Float64Array(quantum),
@@ -20,6 +20,7 @@ self.onmessage = ({ data }) => {
         throw Error('앱을 새로고침해 주세요.');
       if (init.plugins != null && !Array.isArray(init.plugins))
         throw Error('플러그인 목록 오류');
+      bits = init.bits === 32 ? 32 : 24;
       rate = init.rate;
       total = init.total;
       fx = chain(init.plugins ?? [], rate, true);
@@ -59,9 +60,15 @@ self.onmessage = ({ data }) => {
       position += n;
       i += n;
     }
-    const out = wav(l, r, rate, 24);
+    const out = wav(l, r, rate, bits);
+    let overflow = false;
+    for (let i = 0; i < size; i++)
+      if (l[i] > 1 || l[i] < -1 || r[i] > 1 || r[i] < -1) {
+        overflow = true;
+        break;
+      }
     self.postMessage(
-      { out, last, protocol: 2, meters: fx.map((e) => e.meters()) },
+      { out, last, overflow, protocol: 2, meters: fx.map((e) => e.meters()) },
       [out],
     );
   } catch (e) {

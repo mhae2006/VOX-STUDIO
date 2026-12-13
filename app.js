@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=16';
+import { panel } from './gfx.mjs?v=17';
 const panels = new WeakMap();
 let snapshots = [];
 function packetAt(frame) {
@@ -20,8 +20,8 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { wavRate, fill } from './pcm.mjs?v=16';
-import { compile } from './engine.mjs?v=16';
+import { wavRate, fill, readWav } from './pcm.mjs?v=17';
+import { compile } from './engine.mjs?v=17';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -377,7 +377,7 @@ function train(plugin) {
   }
   invalidate();
   try {
-    const worker = new Worker('./learn.mjs?v=16', { type: 'module' });
+    const worker = new Worker('./learn.mjs?v=17', { type: 'module' });
     training = { worker, plugin };
     plugin.values.slider4 = 1;
     status(range + ' · 원음 학습 중…');
@@ -389,13 +389,11 @@ function train(plugin) {
         status(
           range + ' · 유효 소음 ' + accepted + ' / ' + required + ' 프레임',
         );
-        panels
-          .get(plugin)
-          ?.meters({
-            learnwait: wait,
-            'leftnr.candidateframes': accepted,
-            'rightnr.candidateframes': accepted,
-          });
+        panels.get(plugin)?.meters({
+          learnwait: wait,
+          'leftnr.candidateframes': accepted,
+          'rightnr.candidateframes': accepted,
+        });
         return;
       }
       finish(data);
@@ -418,6 +416,7 @@ function train(plugin) {
   }
 }
 
+$('bits').onchange = () => render();
 function render(delay = 0) {
   if (training) return;
   const resume = playing;
@@ -431,9 +430,12 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=16', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=17', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
+      const bits = Number($('bits').value),
+        frameBytes = bits / 4;
+      let overload = false;
       let sent = 0,
         header;
       function send() {
@@ -443,7 +445,8 @@ function render(delay = 0) {
           source.numberOfChannels > 1
             ? source.getChannelData(1).slice(sent, end)
             : left;
-        const init = sent === 0 ? { plugins, total, rate, protocol: 2 } : null;
+        const init =
+          sent === 0 ? { plugins, total, rate, bits, protocol: 2 } : null;
         sent = end;
         worker.postMessage(
           { left, right, init },
@@ -457,7 +460,7 @@ function render(delay = 0) {
       }
       worker.onerror = (e) => fail(e.message || '처리 오류');
       worker.onmessage = ({
-        data: { out, last, error, protocol, meters, modes },
+        data: { out, last, error, protocol, meters, modes, overflow },
       }) => {
         if (job !== worker) return;
         if (error) return fail(error);
@@ -481,17 +484,22 @@ function render(delay = 0) {
         }
         const progress = Math.floor((sent / total) * 100);
         if (!last) send();
+        overload ||= overflow;
         if (!header) {
           header = out.slice(0, 44);
           const view = new DataView(header);
-          view.setUint32(4, 36 + total * 6, true);
-          view.setUint32(40, total * 6, true);
+          if (view.getUint16(34, true) !== bits)
+            return fail('새로고침 후 다시 시도하세요.');
+          view.setUint32(4, 36 + total * frameBytes, true);
+          view.setUint32(40, total * frameBytes, true);
         }
         if (out.byteLength > 44) {
           snapshots.push(meters);
           starts.push(ready);
-          ready += (out.byteLength - 44) / 6;
-          packets.push(new Uint8Array(out, 44));
+          ready += (out.byteLength - 44) / frameBytes;
+          packets.push(
+            bits === 32 ? new Float32Array(out, 44) : new Uint8Array(out, 44),
+          );
         }
         if (last && ready !== total) return fail('WAV 길이가 원본과 다릅니다.');
         if (packets.length) {
@@ -515,7 +523,13 @@ function render(delay = 0) {
         save.href = url;
         save.setAttribute('aria-disabled', 'false');
         status(
-          plugins.some((p) => !p.off) ? 'FX 적용 완료' : '원본 재생 준비 완료',
+          overload
+            ? bits === 32
+              ? '피크 초과 · WAV에는 보존되지만 재생 시 소리가 깨질 수 있습니다.'
+              : '피크 초과 · 32비트 Float로 바꾸거나 FX 출력을 낮춰 주세요.'
+            : plugins.some((p) => !p.off)
+              ? 'FX 적용 완료'
+              : '원본 재생 준비 완료',
         );
       };
       send();
@@ -548,18 +562,26 @@ $('audio').onchange = async (e) => {
   try {
     const bytes = await file.arrayBuffer();
     const rate = wavRate(bytes);
-    let buffer;
-    try {
-      buffer = await new OfflineAudioContext(2, 1, rate).decodeAudioData(bytes);
-    } catch (e) {
-      if (rate === 48000) throw e;
-      buffer = await new OfflineAudioContext(2, 1, 48000).decodeAudioData(
-        await file.arrayBuffer(),
-      );
-      $('name').textContent += ' · 48 kHz 변환';
-    }
+    let buffer = readWav(bytes);
+    if (!buffer)
+      try {
+        buffer = await new OfflineAudioContext(2, 1, rate).decodeAudioData(
+          bytes,
+        );
+      } catch (e) {
+        if (rate === 48000) throw e;
+        buffer = await new OfflineAudioContext(2, 1, 48000).decodeAudioData(
+          await file.arrayBuffer(),
+        );
+        $('name').textContent += ' · 48 kHz 변환';
+      }
     if (buffer.duration > 300) throw Error('5분 이하의 파일을 선택하세요.');
+    if (buffer.numberOfChannels > 2)
+      throw Error(
+        '채널 손실 방지를 위해 모노 또는 스테레오 파일을 선택하세요.',
+      );
     source = buffer;
+    $('name').textContent += ' · ' + buffer.sampleRate + ' Hz';
     setupWave();
     save.download = file.name.replace(/\.[^.]+$/, '') + '-VOX.wav';
     render();
