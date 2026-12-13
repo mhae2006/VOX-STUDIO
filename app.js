@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=15';
+import { panel } from './gfx.mjs?v=16';
 const panels = new WeakMap();
 let snapshots = [];
 function packetAt(frame) {
@@ -20,8 +20,8 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { wavRate, fill } from './pcm.mjs?v=15';
-import { compile } from './engine.mjs?v=15';
+import { wavRate, fill } from './pcm.mjs?v=16';
+import { compile } from './engine.mjs?v=16';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -370,20 +370,35 @@ function train(plugin) {
     if (profile) {
       plugin.profile = profile;
       plugin.learnedRange = range;
-      plugin.values.slider3 = 1;
+      if (!plugin.liveNoise) plugin.values.slider3 = 1;
     } else error(reason);
     draw();
     render();
   }
   invalidate();
   try {
-    const worker = new Worker('./learn.mjs?v=15', { type: 'module' });
+    const worker = new Worker('./learn.mjs?v=16', { type: 'module' });
     training = { worker, plugin };
     plugin.values.slider4 = 1;
     status(range + ' · 원음 학습 중…');
     draw();
     worker.onmessage = ({ data }) => {
-      if (training?.worker === worker) finish(data);
+      if (training?.worker !== worker) return;
+      if (data.progress) {
+        const { accepted, required, wait } = data.progress;
+        status(
+          range + ' · 유효 소음 ' + accepted + ' / ' + required + ' 프레임',
+        );
+        panels
+          .get(plugin)
+          ?.meters({
+            learnwait: wait,
+            'leftnr.candidateframes': accepted,
+            'rightnr.candidateframes': accepted,
+          });
+        return;
+      }
+      finish(data);
     };
     worker.onerror = () => {
       if (training?.worker === worker)
@@ -416,7 +431,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=15', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=16', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,
@@ -565,7 +580,7 @@ $('fx').onchange = async (e) => {
   for (const file of files) {
     try {
       const src = await file.text();
-      const { sliders, hasSerialize, supportsNoise } = compile(
+      const { sliders, hasSerialize, supportsNoise, liveNoise } = compile(
         src,
         source?.sampleRate ?? 48000,
       );
@@ -575,6 +590,7 @@ $('fx').onchange = async (e) => {
         sliders,
         hasSerialize,
         supportsNoise,
+        liveNoise,
         values: Object.fromEntries(sliders.map((s) => [s.key, s.value])),
         off: false,
       });
@@ -624,8 +640,14 @@ function draw() {
       note.textContent = plugin.profile
         ? '학습 완료 · ' +
           plugin.learnedRange +
-          (plugin.values.slider3 ? ' · HQ' : ' · Live에서는 적용 안 됨')
-        : '소음만 선택하면 원음으로 학습 후 HQ로 자동 적용됩니다.';
+          (plugin.values.slider3
+            ? ' · HQ'
+            : plugin.liveNoise
+              ? ' · Live'
+              : ' · Live에서는 적용 안 됨')
+        : plugin.liveNoise
+          ? '소음만 선택하세요. 현재 모드에서 학습하고 Live와 HQ에 함께 적용합니다.'
+          : '소음만 선택하면 원음으로 학습 후 HQ로 자동 적용됩니다.';
       learn.textContent =
         training?.plugin === plugin ? '학습 취소' : '선택 구간 학습';
       learn.disabled = plugin.off || (!!training && training.plugin !== plugin);
@@ -663,6 +685,11 @@ function draw() {
           endTraining();
           draw();
           render();
+          return;
+        }
+        if (training?.plugin === plugin && mode !== plugin.values.slider3) {
+          plugin.values.slider3 = mode;
+          draw();
           return;
         }
         if (!training && plugin.values.slider4) {
