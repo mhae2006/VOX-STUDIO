@@ -1,4 +1,4 @@
-import { chain, wav } from './render.mjs?v=14';
+import { chain, wav, begin } from './render.mjs?v=15';
 
 // Keep one chain alive across packets, including delay lines and @block state.
 let fx, rate, total, delay, position;
@@ -23,7 +23,7 @@ self.onmessage = ({ data }) => {
       rate = init.rate;
       total = init.total;
       fx = chain(init.plugins ?? [], rate, true);
-      delay = fx.reduce((n, e) => n + e.latency, 0);
+      delay = begin(fx, total, rate);
       position = 0;
       if (init.protocol === 2)
         self.postMessage({ protocol: 2, modes: fx.map((e) => e.execution) });
@@ -38,13 +38,18 @@ self.onmessage = ({ data }) => {
       r = new Float32Array(size);
     for (let i = 0, j = 0; i < count;) {
       const phase = position % quantum;
-      const n = Math.min(count - i, quantum - phase);
+      const n = Math.min(
+        count - i,
+        quantum - phase,
+        total < quantum && position < total ? total - position : Infinity,
+      );
       for (let k = 0; k < n; k++) {
         workL[k] = left[i + k] ?? 0;
         workR[k] = right[i + k] ?? 0;
       }
       for (const effect of fx) {
-        if (!phase) effect.block(Math.min(quantum, total + delay - position));
+        if (position && (!phase || (total < quantum && position === total)))
+          effect.block(Math.min(quantum - phase, total + delay - position));
         effect.processBlock(workL, workR, n);
       }
       for (let k = Math.max(0, delay - position); k < n; k++) {

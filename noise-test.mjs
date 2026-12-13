@@ -7,39 +7,62 @@ if (!process.argv[2]) {
   console.log('Usage: node noise-test.mjs path/to/plugin.jsfx');
   process.exit(0);
 }
-const src = readFileSync(process.argv[2], 'utf8'),
-  rate = 48000;
-const left = Float32Array.from(
-  { length: 4800 },
-  (_, i) => 0.002 * Math.sin((i * Math.PI) / 24),
-);
-const values = { slider1: 90, slider3: 1, slider4: 0 };
-const profile = learn({ src, left, right: left, rate, values });
-const silent = new Float32Array(4800);
-assert.throws(
-  () => learn({ src, left: silent, right: silent, rate, values }),
-  /무음/,
-);
-function output(saved) {
-  const [fx] = chain(
-    [{ src, values: { ...values, slider2: 5 }, profile: saved }],
+const src = readFileSync(process.argv[2], 'utf8');
+for (const rate of [44100, 48000, 96000]) {
+  const left = Float32Array.from(
+    { length: rate / 10 },
+    (_, i) => 0.002 * Math.sin((i * Math.PI * 2000) / rate),
+  );
+  const values = { slider1: 90, slider3: 1, slider4: 0 };
+  const profile = learn({ src, left, right: left, rate, values });
+  const silent = new Float32Array(4800);
+  assert.throws(
+    () => learn({ src, left: silent, right: silent, rate, values }),
+    /무음/,
+  );
+  function output(saved) {
+    const [fx] = chain(
+      [{ src, values: { ...values, slider2: 5 }, profile: saved }],
+      rate,
+      true,
+    );
+    let power = 0;
+    for (let i = 0; i < 24064; i += 128) {
+      const l = Float64Array.from(
+        { length: 128 },
+        (_, j) => left[(i + j) % left.length],
+      );
+      fx.block(128);
+      const r = l.slice();
+      fx.processBlock(l, r, 128);
+      assert.deepEqual(l, r);
+      if (i >= 8192) for (const x of l) power += x * x;
+    }
+    if (saved) assert.deepEqual(fx.captureProfile(), saved);
+    return power;
+  }
+  const wet = output(structuredClone(profile)),
+    auto = output();
+  console.log({ rate, wet, auto, attenuationDB: 10 * Math.log10(wet / auto) });
+  assert(wet < auto && wet > 0);
+
+  assert.throws(
+    () =>
+      chain([{ src, values, profile }], rate === 48000 ? 44100 : 48000, true),
+    /프로필/,
+  );
+  const [dry] = chain(
+    [{ src, values: { ...values, slider6: 2 }, profile }],
     rate,
     true,
   );
-  let power = 0;
-  for (let i = 0; i < 24064; i += 128) {
-    const l = Float64Array.from(
-      { length: 128 },
-      (_, j) => left[(i + j) % left.length],
-    );
-    fx.block(128);
-    fx.processBlock(l, l.slice(), 128);
-    if (i >= 8192) for (const x of l) power += x * x;
+  dry.block(128);
+  const delay = dry.latency;
+  assert(delay > 0);
+  for (let i = 0; i < delay + 128; i++) {
+    if (i && i % 128 === 0) dry.block(128);
+    const [a, b] = dry.sample(i === 0 ? 0.5 : 0, i === 1 ? -0.25 : 0);
+    assert.equal(a, i === delay ? 0.5 : 0);
+    assert.equal(b, i === delay + 1 ? -0.25 : 0);
   }
-  if (saved) assert.deepEqual(fx.captureProfile(), saved);
-  return power;
 }
-const wet = output(structuredClone(profile)),
-  auto = output();
-console.log({ wet, auto });
-assert(wet < auto && wet > 0);

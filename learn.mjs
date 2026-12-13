@@ -1,10 +1,9 @@
-import { compile } from './engine.mjs?v=14';
+import { compile } from './engine.mjs?v=15';
 export function learn({ src, values, left, right, rate }) {
-  const fx = compile(src, rate, true);
+  const fx = compile(src, rate, true, { ...values, slider3: 1, slider4: 0 });
   if (!fx.supportsNoise || !left.length || left.length !== right.length)
     throw Error('학습 구간을 확인하세요.');
-  for (const k in values) fx.set(k, values[k]);
-  fx.set('slider3', 1);
+
   fx.set('slider4', 1);
   const l = new Float64Array(128),
     r = new Float64Array(128);
