@@ -31,3 +31,15 @@ assert.throws(
   /Unsupported function/,
 );
 console.log('PASS: serialize sections, sliders, audio, unsupported DSP calls');
+for (const fast of [false, true]) {
+  const fx = compile(
+    'slider1:1<0,1,1>Enable\n' +
+      state +
+      '@block\nslider1 ? (slider1=0;sliderchange(1);slider_automate(1););\n@sample\nspl0*=slider1;',
+    48000,
+    fast,
+  );
+  fx.block(128);
+  assert.deepEqual(fx.sample(1, 1), [0, 1]);
+}
+console.log('PASS: host notifications in audio sections');

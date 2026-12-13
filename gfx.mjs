@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=12';
+import { compile } from './engine.mjs?v=13';
 
 // Only the interpreter invokes these canvas operations. Audio state lives
 // in the worker, so display code cannot directly modify its sample buffers.
@@ -65,8 +65,6 @@ function canvasAPI(ctx, env) {
         })
         .slice(0, 4096);
     },
-    sliderchange: () => 0,
-    slider_automate: () => 0,
     time_precise: () => performance.now() / 1000,
   };
 }

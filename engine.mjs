@@ -71,6 +71,9 @@ export function compile(source, rate = 48000, fast = false) {
     if (!['init', 'slider', 'block', 'sample', 'gfx'].includes(k))
       throw Error('Unsupported section ' + k);
   const fn = {
+    // Offline DSP keeps slider assignments but has no DAW automation lane.
+    sliderchange: () => 0,
+    slider_automate: () => 0,
     abs: Math.abs,
     min: Math.min,
     max: Math.max,
@@ -835,7 +838,7 @@ export function compile(source, rate = 48000, fast = false) {
   run(slider);
   const meterNames =
     fast && sections.gfx
-      ? [...new Set(sections.gfx.toLowerCase().match(/[a-z_]\w*/g))]
+      ? [...new Set(sections.gfx.toLowerCase().match(/[a-z_][\w.]*/g))]
           .filter(
             (name) =>
               !/^slider\d+$/.test(name) &&

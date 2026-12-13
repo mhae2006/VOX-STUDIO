@@ -1,14 +1,14 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r12-serialize';
+const key = 'vox-r13-slider';
 const files = [
   './',
   './index.html',
-  './app.js?v=12',
-  './gfx.mjs?v=12',
-  './engine.mjs?v=12',
-  './render.mjs?v=12',
-  './worker.js?v=12',
+  './app.js?v=13',
+  './gfx.mjs?v=13',
+  './engine.mjs?v=13',
+  './render.mjs?v=13',
+  './worker.js?v=13',
   './manifest.json',
 ];
 const assets = new Set(
@@ -43,6 +43,7 @@ self.addEventListener('activate', (event) => {
         'vox-r9-gfx',
         'vox-r10-reads',
         'vox-r11-blocks',
+        'vox-r12-serialize',
       ]) {
         await caches.delete(old);
       }
