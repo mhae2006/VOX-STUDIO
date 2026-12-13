@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=19';
+import { compile } from './engine.mjs?v=20';
 
 // Only the interpreter invokes these canvas operations. Audio state lives
 // in the worker, so display code cannot directly modify its sample buffers.
@@ -68,7 +68,7 @@ function canvasAPI(ctx, env) {
     time_precise: () => performance.now() / 1000,
   };
 }
-export function panel(plugin, changed, fallback, rate = 48000) {
+export function panel(plugin, changed, fallback, rate = 48000, initial) {
   const match = /^@gfx(?:[ \t]+(\d+)[ \t]+(\d+))?/m.exec(plugin.src);
   if (!match) return null;
   const w = Math.min(1600, Number(match[1]) || 480),
@@ -80,7 +80,7 @@ export function panel(plugin, changed, fallback, rate = 48000) {
   canvas.setAttribute('aria-label', plugin.name + ' JSFX');
   const ctx = canvas.getContext('2d');
   ctx.scale(2, 2);
-  const engine = compile(plugin.src, rate, false, plugin.values);
+  const engine = initial ?? compile(plugin.src, rate, false, plugin.values);
   const paint = engine.graphics((env) => canvasAPI(ctx, env));
   const input = { gfx_w: w, gfx_h: h, mouse_x: -1, mouse_y: -1, mouse_cap: 0 };
   let pointer = null,

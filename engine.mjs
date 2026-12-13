@@ -1,4 +1,17 @@
 // Experimental EEL subset; bounded interpreter with optional worker specialization.
+// Cache code only. Each invocation binds fresh slots, memory and helpers.
+let previousBuild;
+function buildKernel(...args) {
+  if (
+    previousBuild &&
+    args.length === previousBuild.args.length &&
+    args.every((arg, i) => arg === previousBuild.args[i])
+  )
+    return previousBuild.factory;
+  const factory = new Function(...args);
+  previousBuild = { args, factory };
+  return factory;
+}
 export function compile(source, rate = 48000, fast = false, initial = {}) {
   const owns = (object, key) =>
     Object.prototype.hasOwnProperty.call(object, key);
@@ -422,6 +435,20 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
                 a[0].code +
                 '}while(truth(r));return r})()',
             );
+          // Loops without function parameters need no per-sample closure.
+          if (x === 'loop' && !def) {
+            const id = bodies.length;
+            bodies.push(
+              'function loop' +
+                id +
+                '(){let tmp,r=0,n=Math.max(0,Math.floor(' +
+                a[0].code +
+                '));while(n--){tick();r=' +
+                a[1].code +
+                '}return r}',
+            );
+            return value('loop' + id + '()');
+          }
           if (x === 'loop')
             return value(
               '(()=>{let r=0,n=Math.max(0,Math.floor(' +
@@ -487,6 +514,31 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
         return value('slow[' + (slow.length - 1) + ']()');
       },
     };
+    // Keep large @sample programs within mobile JIT optimization budgets.
+    // Split only between complete statements, retaining a single cost charge.
+    const sequence = root.seq;
+    root.seq = (items, top) => {
+      if (!top || argsOf(items).length < 6000) return sequence(items);
+      const chunks = [];
+      let group = [],
+        size = 0;
+      function flush() {
+        const id = chunks.length;
+        bodies.push(
+          'function chunk' + id + '(){let tmp;return (' + argsOf(group) + ')}',
+        );
+        chunks.push('chunk' + id + '()');
+        group = [];
+        size = 0;
+      }
+      for (const item of items) {
+        if (size && size + item.code.length > 3000) flush();
+        group.push(item);
+        size += item.code.length;
+      }
+      flush();
+      return value('(cost(' + items.length + '),' + chunks.join(',') + ')');
+    };
     const expr = parse(sections.sample, root, false, fallback).code;
     if (slow.length && slow.length === statements.length) return null;
     const leftSlot = variable('spl0'),
@@ -514,7 +566,7 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
         return r
       }
     `;
-    const build = new Function(
+    const build = buildKernel(
       'v',
       'mem',
       'low',
@@ -566,7 +618,8 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
       re =
         /\s*(?:(\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)|([a-z_$][\w.$]*)|(===|!==|==|!=|<=|>=|<<|>>|&&|\|\||\+=|-=|\*=|\/=|[&|~=+\-*/%^(),;?:!<>\[\]]))/iy,
       p = 0;
-    while (s.slice(p).trim()) {
+    const endOffset = s.trimEnd().length;
+    while (p < endOffset) {
       if (graphics) {
         const match = /^\s*("(?:[^"\\]|\\.)*"|'[^']{1,4}'|#\w+|&(?!&))/.exec(
           s.slice(p),
@@ -631,7 +684,7 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
         } else a.push(expr(0));
         if (t[i] !== end && i < t.length) need(';');
       }
-      if (emit) return emit.seq(a);
+      if (emit) return emit.seq(a, end === undefined);
       return () => {
         let r = 0;
         for (const f of a) {

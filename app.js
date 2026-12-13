@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=19';
+import { panel } from './gfx.mjs?v=20';
 const panels = new WeakMap();
 let snapshots = [];
 function packetAt(frame) {
@@ -20,13 +20,29 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { wavRate, fill, readWav, copyOriginal } from './pcm.mjs?v=19';
-import { compile } from './engine.mjs?v=19';
+import { wavRate, fill, readWav, copyOriginal } from './pcm.mjs?v=20';
+import { compile } from './engine.mjs?v=20';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
 let source, job, timer, url, context, contextRate;
 const plugins = [];
+const initialPanels = new WeakMap();
+let idleWorker,
+  idleTimer,
+  loadingFX = false;
+function releaseWorker() {
+  clearTimeout(idleTimer);
+  idleWorker?.terminate();
+  idleWorker = null;
+}
+function renderWorker() {
+  clearTimeout(idleTimer);
+  const worker =
+    idleWorker ?? new Worker('./worker.js?v=20', { type: 'module' });
+  idleWorker = null;
+  return worker;
+}
 const status = (text) => ($('status').textContent = text);
 const error = (text) => ($('error').textContent = text);
 $('open').onclick = () => $('audio').click();
@@ -87,14 +103,17 @@ $('fit').onclick = () => setView((last - first) * 1.25, (first + last) / 2);
 $('pan').oninput = (e) => setView(span, e.target.valueAsNumber, 0);
 $('back').onclick = () => setView(span, left - span * 0.4, 0);
 $('next').onclick = () => setView(span, left + span * 0.4, 0);
-function position() {
+function elapsedFrames(item, now) {
+  return Math.min(
+    item.count,
+    Math.max(0, Math.floor((now - item.start) * source.sampleRate + 1e-6)),
+  );
+}
+function position(now = context?.currentTime ?? 0) {
   if (!scheduled.length) return cursor;
-  const now = context.currentTime;
   const item = scheduled.find((s) => s.end > now);
   if (!item) return cursor;
-  const frame =
-    item.frame +
-    Math.max(0, Math.floor((now - item.start) * source.sampleRate));
+  const frame = item.frame + elapsedFrames(item, now);
   return loop
     ? first + ((frame - first) % (last - first))
     : Math.min(frame, source.length);
@@ -249,8 +268,9 @@ wave.onpointercancel = wave.onlostpointercapture = (e) => {
 
 let clockTimer;
 function pause(reset = false) {
-  collectPlayed();
-  cursor = reset ? (loop || training?.bound ? first : 0) : position();
+  const now = context?.currentTime ?? 0;
+  collectPlayed(now);
+  cursor = reset ? (loop || training?.bound ? first : 0) : position(now);
   playing = false;
   clearInterval(clockTimer);
   clockTimer = null;
@@ -328,7 +348,7 @@ function pump() {
     node.onended = () => {
       const i = scheduled.indexOf(item);
       if (i < 0) return;
-      collectPlayed(item.end);
+      collectPlayed(Math.max(context.currentTime, item.end));
       scheduled.splice(i, 1);
       pump();
     };
@@ -341,6 +361,7 @@ function pump() {
   }
 }
 play.onclick = async () => {
+  if (play.disabled || loadingFX || !complete) return;
   if (playing) return pause();
   try {
     if (
@@ -446,21 +467,11 @@ function dispatchTake() {
     left === right ? [left.buffer] : [left.buffer, right.buffer],
   );
 }
-function collectPlayed(through = 0) {
+function collectPlayed(through = context?.currentTime ?? 0) {
   const t = training;
   if (!t || t.stopping || !context) return;
   for (const item of scheduled) {
-    const played = Math.min(
-      item.count,
-      Math.max(
-        0,
-        Math.floor(
-          (Math.max(through, context.currentTime) - item.start) *
-            source.sampleRate +
-            1e-6,
-        ),
-      ),
-    );
+    const played = elapsedFrames(item, through);
     if (played <= item.sent) continue;
     const start =
       item.first +
@@ -531,7 +542,7 @@ function train(plugin) {
     render();
   }
   try {
-    const worker = new Worker('./learn.mjs?v=19', { type: 'module' });
+    const worker = new Worker('./learn.mjs?v=20', { type: 'module' });
     t = training = {
       worker,
       plugin,
@@ -590,18 +601,12 @@ function train(plugin) {
 $('bits').onchange = () => render();
 function render(delay = 0) {
   if (training) return;
-  const resume = playing;
   invalidate();
   if (!source) return;
-  if (resume) {
-    playing = true;
-    play.textContent = 'Ⅱ 일시정지';
-    play.disabled = false;
-  }
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=19', { type: 'module' }));
+      const worker = (job = renderWorker());
       const total = source.length,
         rate = source.sampleRate;
       const bits = Number($('bits').value),
@@ -678,24 +683,19 @@ function render(delay = 0) {
             '24비트 범위를 초과했습니다. 32비트 Float를 선택하거나 FX 출력을 낮춰 주세요.',
           );
         if (last && ready !== total) return fail('WAV 길이가 원본과 다릅니다.');
-        if (packets.length) {
-          play.disabled = false;
-          if (!last)
-            status(
-              (buffering ? 'FX 처리 대기 중 · ' : '재생 가능 · ') +
-                'WAV 준비 ' +
-                progress +
-                '%',
-            );
+        if (!last) {
+          status('FX 처리 중… ' + progress + '%');
+          return;
         }
-        complete = last;
-        pump();
-        if (!last) return;
-        worker.terminate();
         job = null;
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
+        idleWorker = worker;
+        idleTimer = setTimeout(releaseWorker, 45000);
         url = URL.createObjectURL(
           new Blob([header, ...packets], { type: 'audio/wav' }),
         );
+        complete = true;
+        play.disabled = loadingFX;
         save.href = url;
         save.setAttribute('aria-disabled', 'false');
         status(
@@ -728,6 +728,7 @@ $('audio').onchange = async (e) => {
     delete p.learnedRange;
   }
   source = null;
+  releaseWorker();
   draw();
   invalidate();
   error('');
@@ -770,16 +771,18 @@ $('audio').onchange = async (e) => {
 $('fx').onchange = async (e) => {
   const files = Array.from(e.target.files);
   e.target.value = '';
+  if (!files.length) return;
+  if (playing) pause();
+  loadingFX = true;
+  play.disabled = true;
   $('add').disabled = true;
   const errors = [],
     added = [];
   for (const file of files) {
     try {
       const src = await file.text();
-      const { sliders, hasSerialize, supportsNoise, liveNoise } = compile(
-        src,
-        source?.sampleRate ?? 48000,
-      );
+      const engine = compile(src, source?.sampleRate ?? 48000);
+      const { sliders, hasSerialize, supportsNoise, liveNoise } = engine;
       added.push({
         src,
         name: file.name,
@@ -790,11 +793,14 @@ $('fx').onchange = async (e) => {
         values: Object.fromEntries(sliders.map((s) => [s.key, s.value])),
         off: false,
       });
+      initialPanels.set(added[added.length - 1], engine);
     } catch (e) {
       errors.push(file.name + ' · ' + e.message);
     }
   }
   $('add').disabled = false;
+  loadingFX = false;
+  play.disabled = !complete;
   error(errors.join(' / '));
   if (added.length) {
     plugins.push(...added);
@@ -898,7 +904,15 @@ function draw() {
       summary.textContent = '기본 슬라이더 · 지원하지 않는 플러그인 화면';
     }
     try {
-      view = panel(plugin, syncValues, fallback, source?.sampleRate ?? 48000);
+      const initial = initialPanels.get(plugin);
+      initialPanels.delete(plugin);
+      view = panel(
+        plugin,
+        syncValues,
+        fallback,
+        source?.sampleRate ?? 48000,
+        initial,
+      );
     } catch {
       fallback();
     }

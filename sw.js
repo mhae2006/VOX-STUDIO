@@ -1,16 +1,16 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r19-pocket';
+const key = 'vox-r20-kernel';
 const files = [
   './',
   './index.html',
-  './app.js?v=19',
-  './gfx.mjs?v=19',
-  './engine.mjs?v=19',
-  './render.mjs?v=19',
-  './worker.js?v=19',
-  './learn.mjs?v=19',
-  './pcm.mjs?v=19',
+  './app.js?v=20',
+  './gfx.mjs?v=20',
+  './engine.mjs?v=20',
+  './render.mjs?v=20',
+  './worker.js?v=20',
+  './learn.mjs?v=20',
+  './pcm.mjs?v=20',
   './manifest.json',
 ];
 const assets = new Set(
@@ -26,7 +26,7 @@ self.addEventListener('install', (event) => {
       const entry = await cache.match(
         new URL('./index.html', self.registration.scope).href,
       );
-      if (!entry || !(await entry.text()).includes('./app.js?v=19'))
+      if (!entry || !(await entry.text()).includes('./app.js?v=20'))
         throw Error('Incomplete deployment');
       await self.skipWaiting();
     })(),
@@ -57,6 +57,7 @@ self.addEventListener('activate', (event) => {
         'vox-r16-learn',
         'vox-r17-float',
         'vox-r18-ui',
+        'vox-r19-pocket',
         'vox-r19-transport',
       ]) {
         await caches.delete(old);

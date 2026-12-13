@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=19';
+import { compile } from './engine.mjs?v=20';
 export function chain(spec, rate, fast = false) {
   return spec
     .filter((f) => !f.off)

@@ -95,3 +95,21 @@ for (const [mode, src] of [
   }
 }
 console.log('PASS: compiled, mixed and interpreted blocks, stateful indices');
+
+// Large programs use multiple kernels. A cached factory must never retain
+// slider values, filter history or memory from a previous render.
+const large = `slider1:1<0,2,1>Gain
+@init
+b=64;
+@sample
+loop(3,loop(2,b[0]+=slider1;););
+${'spl0+=0.0001;'.repeat(600)}
+spl0*=slider1;spl1=b[0];`;
+const firstKernel = compile(large, 48000, true);
+const secondKernel = compile(large, 48000, true, { slider1: 2 });
+const reference = compile(large, 48000, false);
+assert.equal(secondKernel.execution, 'fast');
+assert.deepEqual(firstKernel.sample(1, 0), reference.sample(1, 0));
+assert.equal(secondKernel.sample(1, 0)[1], 12);
+assert.deepEqual(firstKernel.sample(1, 0), reference.sample(1, 0));
+console.log('PASS split sample, nested loops and isolated kernel state');
