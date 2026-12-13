@@ -121,3 +121,24 @@ export function fill(
     }
   }
 }
+
+// Read exactly what the transport scheduled, even when one buffer spans
+// many explicitly requested loop passes. No gain, summing or conversion.
+export function copyOriginal(channels, source, start, first, end) {
+  const cycle = end - first;
+  if (cycle <= 0 || start < first || start >= end)
+    throw Error('잘못된 원음 구간');
+  for (let c = 0; c < channels.length; c++) {
+    if (c && channels[c] === channels[0]) continue;
+    const out = channels[c],
+      input = source.getChannelData(Math.min(c, source.numberOfChannels - 1));
+    const n = Math.min(out.length, end - start);
+    out.set(input.subarray(start, start + n));
+    if (n < out.length)
+      out.set(
+        input.subarray(first, first + Math.min(start - first, out.length - n)),
+        n,
+      );
+    for (let i = cycle; i < out.length; i *= 2) out.copyWithin(i, 0, i);
+  }
+}

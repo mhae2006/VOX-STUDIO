@@ -1,16 +1,16 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r18-ui';
+const key = 'vox-r19-transport';
 const files = [
   './',
   './index.html',
-  './app.js?v=18',
-  './gfx.mjs?v=18',
-  './engine.mjs?v=18',
-  './render.mjs?v=18',
-  './worker.js?v=18',
-  './learn.mjs?v=18',
-  './pcm.mjs?v=18',
+  './app.js?v=19',
+  './gfx.mjs?v=19',
+  './engine.mjs?v=19',
+  './render.mjs?v=19',
+  './worker.js?v=19',
+  './learn.mjs?v=19',
+  './pcm.mjs?v=19',
   './manifest.json',
 ];
 const assets = new Set(
@@ -23,6 +23,11 @@ self.addEventListener('install', (event) => {
       await cache.addAll(
         [...assets].map((url) => new Request(url, { cache: 'reload' })),
       );
+      const entry = await cache.match(
+        new URL('./index.html', self.registration.scope).href,
+      );
+      if (!entry || !(await entry.text()).includes('./app.js?v=19'))
+        throw Error('Incomplete deployment');
       await self.skipWaiting();
     })(),
   );
@@ -51,6 +56,7 @@ self.addEventListener('activate', (event) => {
         'vox-r15-dsp',
         'vox-r16-learn',
         'vox-r17-float',
+        'vox-r18-ui',
       ]) {
         await caches.delete(old);
       }
@@ -59,10 +65,29 @@ self.addEventListener('activate', (event) => {
 });
 self.addEventListener('fetch', (event) => {
   const request = event.request;
-  if (request.method !== 'GET' || !assets.has(request.url)) return;
+  if (request.method !== 'GET') return;
+  const url = new URL(request.url);
+  const scope = new URL(self.registration.scope);
+  if (url.origin !== scope.origin) return;
+  const page =
+    request.mode === 'navigate' &&
+    (url.pathname === scope.pathname ||
+      url.pathname === scope.pathname + 'index.html');
+  if (!page && !assets.has(request.url)) return;
   event.respondWith(
     (async () => {
       const cache = await caches.open(key);
+      if (page) {
+        // A navigation can discover the next release even before activation.
+        try {
+          const live = await fetch(request, { cache: 'no-store' });
+          if (live.ok) return live;
+        } catch {}
+        return (
+          (await cache.match(new URL('./index.html', scope).href)) ||
+          Response.error()
+        );
+      }
       return (await cache.match(request)) || fetch(request);
     })(),
   );
