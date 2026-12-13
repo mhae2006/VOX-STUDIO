@@ -33,3 +33,7 @@ HTTPS 또는 localhost에서 실행합니다. 테스트 명령은 `node test.mjs
 - 고속 실행이 어려운 구문이 있으면 해당 `@sample` 최상위 문장만 인터프리터로 실행합니다. 플러그인 카드에 부분 또는 전체 호환 모드를 표시합니다. 브라우저 정책상 동적 컴파일을 사용할 수 없을 때는 전체 호환 모드로 실행합니다.
 - 구조 참고 자료는 [LMMS 믹서](https://github.com/LMMS/lmms/blob/master/src/core/Mixer.cpp), [ysfx 처리 루프](https://github.com/jpcima/ysfx/blob/master/sources/ysfx.cpp), [WDL EEL2 컴파일러](https://github.com/justinfrankel/WDL/blob/main/WDL/eel2/nseel-compiler.c)입니다. 외부 엔진을 설치할 필요는 없습니다.
 - `node fast-test.mjs`와 `node test.mjs`에서 처리 모드 선택과 기준 출력 일치 여부를 검사합니다.
+
+## JSFX 상태 저장 구문
+
+프로젝트 저장·복원 시에 쓰이는 `@serialize` 구문은 파일을 불러올 때 건너뜁니다. WAV 저장에는 현재 설정으로 처리한 오디오가 포함됩니다. 플러그인 내부 상태나 학습한 프로필은 저장·복원하지 않습니다. `node serialize-test.mjs`로 확인할 수 있습니다.

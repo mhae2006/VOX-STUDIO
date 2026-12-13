@@ -62,6 +62,10 @@ export function compile(source, rate = 48000, fast = false) {
     /^@(\w+)[^\n]*\n([\s\S]*?)(?=^@\w+|(?![\s\S]))/gm,
   ))
     sections[m[1]] = m[2];
+  // @serialize runs on project save/restore, never during offline rendering.
+  // Leave its host-only file_* calls out of both DSP execution paths.
+  const hasSerialize = Object.hasOwn(sections, 'serialize');
+  delete sections.serialize;
   if (!sections.sample) throw Error('@sample required');
   for (const k of Object.keys(sections))
     if (!['init', 'slider', 'block', 'sample', 'gfx'].includes(k))
@@ -864,6 +868,7 @@ export function compile(source, rate = 48000, fast = false) {
       };
     },
     sliders,
+    hasSerialize,
     accelerated: !!compiled,
     execution: compiled ? (compiled.slow ? 'mixed' : 'fast') : 'interpreter',
     processBlock(left, right, n) {

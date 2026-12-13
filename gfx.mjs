@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=11';
+import { compile } from './engine.mjs?v=12';
 
 // Only the interpreter invokes these canvas operations. Audio state lives
 // in the worker, so display code cannot directly modify its sample buffers.

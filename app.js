@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=11';
+import { panel } from './gfx.mjs?v=12';
 const panels = new WeakMap();
 let snapshots = [];
 function displayMeters(frame) {
@@ -10,7 +10,7 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { compile } from './engine.mjs?v=11';
+import { compile } from './engine.mjs?v=12';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -357,7 +357,7 @@ function render(delay = 0) {
   status('FX 처리 중…');
   timer = setTimeout(() => {
     try {
-      const worker = (job = new Worker('./worker.js?v=11', { type: 'module' }));
+      const worker = (job = new Worker('./worker.js?v=12', { type: 'module' }));
       const total = source.length,
         rate = source.sampleRate;
       let sent = 0,
@@ -488,11 +488,12 @@ $('fx').onchange = async (e) => {
   for (const file of files) {
     try {
       const src = await file.text();
-      const { sliders } = compile(src, 48000);
+      const { sliders, hasSerialize } = compile(src, 48000);
       added.push({
         src,
         name: file.name,
         sliders,
+        hasSerialize,
         values: Object.fromEntries(sliders.map((s) => [s.key, s.value])),
         off: false,
       });
@@ -533,6 +534,11 @@ function draw() {
     };
     row.append(title, toggle, remove);
     card.append(row);
+    if (plugin.hasSerialize) {
+      const note = document.createElement('small');
+      note.textContent = '플러그인 내부 상태는 저장하거나 복원하지 않습니다.';
+      card.append(note);
+    }
     const controls = document.createElement('details');
     const summary = document.createElement('summary');
     summary.textContent = '슬라이더 조절';
