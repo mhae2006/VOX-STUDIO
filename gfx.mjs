@@ -1,4 +1,4 @@
-import { compile } from './engine.mjs?v=22';
+import { compile } from './engine.mjs?v=23';
 
 // Only the interpreter invokes these canvas operations. Audio state lives
 // in the worker, so display code cannot directly modify its sample buffers.
@@ -45,6 +45,9 @@ function canvasAPI(ctx, env) {
       ctx.fillText(String(s), env.gfx_x, env.gfx_y);
       env.gfx_x += ctx.measureText(String(s)).width;
       return 0;
+    },
+    gfx_printf(format, ...args) {
+      return this.gfx_drawstr(this.sprintf(format, ...args));
     },
     gfx_measurestr(s) {
       return [ctx.measureText(String(s)).width, height];

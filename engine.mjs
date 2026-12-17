@@ -112,7 +112,8 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
       /\b\w+\s*=\s*(\d{6})\s*;/g,
     )) {
       const base = Number(match[1]);
-      if (base >= size && base < 524288)
+      if (base >= 524288 && base < 786432) size = 786432;
+      else if (base >= size && base < 524288)
         size = Math.min(524288, Math.ceil((base + 32768) / 32768) * 32768);
     }
     low = new Float64Array(size);
@@ -441,6 +442,14 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
           throw Error('Interpreter required');
         },
         call(x, a) {
+          if (x === 'while' && a.length === 2)
+            return value(
+              '(()=>{while(truth(' +
+                a[0].code +
+                ')){tick();' +
+                a[1].code +
+                '}return 0})()',
+            );
           if (x === 'while')
             return value(
               '(()=>{let r;do{tick();r=' +
@@ -529,13 +538,17 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
     // Keep large @sample programs within mobile JIT optimization budgets.
     // Split only between complete statements, retaining a single cost charge.
     const sequence = root.seq;
+    let nextChunk = 0;
     root.seq = (items, top) => {
-      if (!top || argsOf(items).length < 6000) return sequence(items);
+      // Huge FFT hop branches can exceed the JIT limit even as one statement.
+      if (!top && (low.length < 786432 || items.length < 10))
+        return sequence(items);
+      if (argsOf(items).length < 6000) return sequence(items);
       const chunks = [];
       let group = [],
         size = 0;
       function flush() {
-        const id = chunks.length;
+        const id = nextChunk++;
         bodies.push(
           'function chunk' + id + '(){let tmp;return (' + argsOf(group) + ')}',
         );
@@ -741,6 +754,19 @@ export function compile(source, rate = 48000, fast = false, initial = {}) {
             a.push(expr(0));
           } while (take(','));
           need(')');
+        }
+        // EEL also supports while(condition)(body), with a pre-test.
+        if (x === 'while' && a.length === 1 && take('(')) {
+          const body = seq(')');
+          need(')');
+          if (emit) return emit.call(x, [a[0], body]);
+          return () => {
+            while (truth(a[0]())) {
+              tick();
+              body();
+            }
+            return 0;
+          };
         }
         if (graphics && x === 'gfx_measurestr' && a.length === 3)
           return () => {

@@ -1,4 +1,4 @@
-import { panel } from './gfx.mjs?v=22';
+import { panel } from './gfx.mjs?v=23';
 const panels = new WeakMap();
 let snapshots = [];
 function packetAt(frame) {
@@ -20,8 +20,8 @@ function displayMeters(frame) {
     active++;
   }
 }
-import { wavRate, fill, readWav, copyOriginal } from './pcm.mjs?v=22';
-import { compile } from './engine.mjs?v=22';
+import { wavRate, fill, readWav, copyOriginal } from './pcm.mjs?v=23';
+import { compile } from './engine.mjs?v=23';
 const $ = (id) => document.getElementById(id);
 const play = $('play'),
   save = $('save');
@@ -39,7 +39,7 @@ function releaseWorker() {
 function renderWorker() {
   clearTimeout(idleTimer);
   const worker =
-    idleWorker ?? new Worker('./worker.js?v=22', { type: 'module' });
+    idleWorker ?? new Worker('./worker.js?v=23', { type: 'module' });
   idleWorker = null;
   return worker;
 }
@@ -418,7 +418,7 @@ function endTraining() {
   clearTimeout(training.timeout);
   training.plugin.values.slider4 = 0;
   training = null;
-  $('baby').disabled = $('add').disabled = false;
+  $('restore').disabled = $('baby').disabled = $('add').disabled = false;
   $('bits').disabled = false;
 }
 function describeTake() {
@@ -543,7 +543,7 @@ function train(plugin) {
     render();
   }
   try {
-    const worker = new Worker('./learn.mjs?v=22', { type: 'module' });
+    const worker = new Worker('./learn.mjs?v=23', { type: 'module' });
     t = training = {
       worker,
       plugin,
@@ -561,7 +561,7 @@ function train(plugin) {
       },
     };
     plugin.values.slider4 = 1;
-    $('baby').disabled = $('add').disabled = true;
+    $('restore').disabled = $('baby').disabled = $('add').disabled = true;
     $('bits').disabled = true;
     ready = source.length;
     complete = true;
@@ -774,27 +774,32 @@ $('fx').onchange = async (e) => {
   e.target.value = '';
   return addPlugins(files);
 };
-$('baby').onclick = () =>
-  addPlugins([
-    {
-      name: 'BABYONE.jsfx',
-      builtin: true,
-      async text() {
-        const response = await fetch('./plugins/BABYONE.jsfx?v=22');
-        if (!response.ok) throw Error('내장 파일을 불러오지 못했습니다.');
-        const src = await response.text();
-        if (!/^desc:BABY ONE\s*$/m.test(src))
-          throw Error('내장 파일을 확인해 주세요.');
-        return src;
+const builtins = [
+  ['baby', 'BABYONE', /^desc:BABY ONE\s*$/m],
+  ['restore', 'BABYRESTORE', /^desc:BABY RESTORE\b/m],
+];
+for (const [id, name, description] of builtins) {
+  $(id).onclick = () =>
+    addPlugins([
+      {
+        name: name + '.jsfx',
+        builtin: id,
+        async text() {
+          const response = await fetch('./plugins/' + name + '.jsfx?v=23');
+          if (!response.ok) throw Error('내장 파일을 불러오지 못했습니다.');
+          const src = await response.text();
+          if (!description.test(src)) throw Error('내장 파일을 확인해 주세요.');
+          return src;
+        },
       },
-    },
-  ]);
+    ]);
+}
 async function addPlugins(files) {
   if (!files.length || loadingFX || training) return;
   if (playing) pause();
   loadingFX = true;
   play.disabled = true;
-  $('baby').disabled = $('add').disabled = true;
+  $('restore').disabled = $('baby').disabled = $('add').disabled = true;
   const errors = [],
     added = [];
   for (const file of files) {
@@ -805,7 +810,7 @@ async function addPlugins(files) {
       added.push({
         src,
         name: file.name,
-        builtin: !!file.builtin,
+        builtin: file.builtin,
         sliders,
         hasSerialize,
         supportsNoise,
@@ -818,7 +823,7 @@ async function addPlugins(files) {
       errors.push(file.name + ' · ' + e.message);
     }
   }
-  $('baby').disabled = $('add').disabled = false;
+  $('restore').disabled = $('baby').disabled = $('add').disabled = false;
   loadingFX = false;
   play.disabled = !complete;
   error(errors.join(' / '));
@@ -829,7 +834,8 @@ async function addPlugins(files) {
   }
 }
 function draw() {
-  $('baby').hidden = plugins.some((p) => p.builtin);
+  for (const [id] of builtins)
+    $(id).hidden = plugins.some((p) => p.builtin === id);
   const root = $('chain');
   root.replaceChildren();
   if (!plugins.length) {

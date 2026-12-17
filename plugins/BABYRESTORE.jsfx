@@ -1,0 +1,1094 @@
+desc:BABY RESTORE v0.40 - STREAMLINE
+// v0.40: packed stereo FFT, scalar linked gain, prefix-normalized correlation.
+// 5/8-window tail, 14ms energy + 4ms log smoother: 35.67ms PDC at 48kHz.
+// No FFT on steady zero amount or silent frames; 25ms automation ramp.
+// No synthetic harmonics; bounded positive restoration and dry residual protection.
+// v0.39: unified protection on positive restoration; static geometry cached, no new FFT or delay.
+// Moving isolated peak tracking limits positive restoration only.
+// Local dry spectral peak evidence; no dry notch.
+// Two broad high-band harmonic-support scores; no harmonic synthesis.
+// v0.34 | ARTIFACT GUARD: broad dry-evidence boost ceiling above 3 kHz.
+// v0.33 | CLEAN PHASE: no synthesized partials, frequency shifts, or nonlinear color.
+// Broad log-gain smoothing across frequency and time; original complex phase only.
+// Conservative on unvoiced/uncertain signals; preserves dry breath and consonants, not a de-breather.
+// ENVELOPE LOCK retained with shorter centered lookahead.
+// Linked phase-preserving restoration; no synthetic partials.
+// Trained MLP on synthetic speech; not a generative voice model.
+slider1:50<0,100,1>음질 복원 (%)
+slider2:0<0,1,1{LIGHT,HEAVY}>품질
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+@init
+function nt(x) ( (2/(1+exp(-2*max(-18,min(18,x)))))-1; );
+N=srate>128000?8192:srate>64000?4096:2048; H=N/4;
+D=10*N/16;
+// Odd centered energy and log-gain windows: total 9ms additional guard delay.
+v31A=max(1,floor(0.0070*srate+.5));v31B=max(1,floor(0.0020*srate+.5));
+v31W=2*v31A+1;v31S=2*v31B+1;v31Delay=v31A+v31B;
+pdc_delay=D+v31Delay; pdc_bot_ch=0; pdc_top_ch=2;
+// Each FFT block starts on a 65536-slot boundary (EEL FFT memory constraint).
+workL=0; netGain=65536; // packed complex FFT and scalar gain, disjoint
+ringL=262144; ringR=278528; olaL=294912; olaR=327680; win=360448;
+meanv=380000; scalev=380032; edges=380064; w1=380128; b1=381000; w2=381100; b2=381500; w3=381600; b3=381700;
+feat=382000; h1=382032; h2=382064; prob=382096; power=382128; cuts=382160; strength=382176; desired=382192; holdcount=382224; memset(holdcount,0,3);
+wr=op=hop=frames=0;v40RingPower=0;v40Rebase=0; mixamt=slider1/100; quality=slider2; meter=0; detected=0;
+sm=1-exp(-1/(max(1,srate)*.025));
+memset(ringL,0,N); memset(ringR,0,N); memset(olaL,0,2*N); memset(olaR,0,2*N); memset(power,0,17); memset(strength,0,3);
+i=0; loop(N, win[i]=.5-.5*cos(2*$pi*i/N); i+=1; );
+// Normalized causal dual window. Sum of analysis*synthesis over all hop phases = 1.
+v29Win=628000;memset(v29Win,0,N);v40Norm=585000;memset(v40Norm,0,H);
+i=N-D;loop(D,v40T=sin($pi*(i-(N-D))/D)^2;v29Win[i]=win[i]*v40T;v40Norm[i%H]+=win[i]*v29Win[i];i+=1;);
+i=N-D;loop(D,v29Win[i]/=(max(1e-12,v40Norm[i%H])*N);i+=1;);
+meanv[0]=-6.047185111; meanv[1]=-0.1739298777; meanv[2]=-2.225902085; meanv[3]=-9.725474025; meanv[4]=-14.48523631; meanv[5]=-15.56595544; meanv[6]=-16.13086245; meanv[7]=-21.31185509;
+meanv[8]=-27.64760509; meanv[9]=-31.8118274; meanv[10]=-38.79087737; meanv[11]=-44.28180903; meanv[12]=-47.03269897; meanv[13]=-53.49446628; meanv[14]=-59.4798756; meanv[15]=-67.78417503;
+meanv[16]=-73.26844839;
+scalev[0]=1.278619504; scalev[1]=0.4950198743; scalev[2]=1.884107387; scalev[3]=2.305469332; scalev[4]=2.270240018; scalev[5]=2.201462536; scalev[6]=3.075156237; scalev[7]=5.136856149;
+scalev[8]=11.27449049; scalev[9]=18.41894729; scalev[10]=21.6952273; scalev[11]=22.19730788; scalev[12]=22.65494413; scalev[13]=22.3346449; scalev[14]=21.77356789; scalev[15]=17.51866971;
+scalev[16]=14.90405376;
+edges[0]=0; edges[1]=250; edges[2]=500; edges[3]=1000; edges[4]=2000; edges[5]=2700; edges[6]=3100; edges[7]=3500;
+edges[8]=3900; edges[9]=4500; edges[10]=5100; edges[11]=5700; edges[12]=6300; edges[13]=7000; edges[14]=7800; edges[15]=8600;
+edges[16]=9500; edges[17]=10500;
+w1[0]=-0.1167418642; w1[1]=0.08592350612; w1[2]=-0.0312375706; w1[3]=-0.2400924856; w1[4]=-0.02913044934; w1[5]=-0.2212706762; w1[6]=-0.03717858061; w1[7]=0.2518922613;
+w1[8]=0.1030889109; w1[9]=0.2197502206; w1[10]=0.02894208215; w1[11]=0.06883952819; w1[12]=-0.0001013861292; w1[13]=-0.00276353808; w1[14]=-0.07955684468; w1[15]=-0.06591009597;
+w1[16]=-0.2567605726; w1[17]=-7.376575985e-05; w1[18]=0.05520356824; w1[19]=0.02392371416; w1[20]=0.02450165168; w1[21]=0.2779494997; w1[22]=0.1595940788; w1[23]=0.04865173218;
+w1[24]=-0.0190049878; w1[25]=-0.04774258685; w1[26]=-0.07606373563; w1[27]=0.06156401836; w1[28]=0.04302954138; w1[29]=0.1216847639; w1[30]=-0.1018080754; w1[31]=0.06875012943;
+w1[32]=0.07074487068; w1[33]=-0.06607017949; w1[34]=-0.09167161893; w1[35]=-0.1606414014; w1[36]=-0.05980048681; w1[37]=-0.1570976009; w1[38]=0.0324546722; w1[39]=0.08620765474;
+w1[40]=-0.1236237496; w1[41]=-0.0265648924; w1[42]=-0.1862666374; w1[43]=0.1564282657; w1[44]=-0.0274181204; w1[45]=-0.2480288897; w1[46]=-0.07564476191; w1[47]=0.03761195569;
+w1[48]=-0.01618154337; w1[49]=0.347261997; w1[50]=-0.1951507386; w1[51]=0.1195531233; w1[52]=0.2548971741; w1[53]=0.1929344263; w1[54]=0.1470091341; w1[55]=0.1072338031;
+w1[56]=0.1569396627; w1[57]=-0.01729766948; w1[58]=0.02769218622; w1[59]=-0.212757188; w1[60]=0.2841026213; w1[61]=-0.01040615769; w1[62]=0.2680103328; w1[63]=0.1915649557;
+w1[64]=0.2295705221; w1[65]=0.1075960804; w1[66]=0.0487277623; w1[67]=-0.09830256629; w1[68]=-0.1414145977; w1[69]=0.02231983953; w1[70]=0.1514493008; w1[71]=0.1566856358;
+w1[72]=-0.113980404; w1[73]=-0.1459595197; w1[74]=0.1660280681; w1[75]=-0.1042082988; w1[76]=0.2675058682; w1[77]=-0.1769577521; w1[78]=0.1323414062; w1[79]=-0.05315346716;
+w1[80]=-0.004054641202; w1[81]=0.03999388324; w1[82]=0.02933914287; w1[83]=0.2207277238; w1[84]=-0.2304562678; w1[85]=0.03318254344; w1[86]=-0.1084773236; w1[87]=-0.0204164048;
+w1[88]=0.01669628216; w1[89]=-0.1326300031; w1[90]=-0.06258876442; w1[91]=0.4126247631; w1[92]=0.04104135872; w1[93]=-0.163701215; w1[94]=-0.1631991701; w1[95]=-0.0339627745;
+w1[96]=-0.08492480095; w1[97]=0.1051306993; w1[98]=0.1238565712; w1[99]=-0.1939620643; w1[100]=0.1373947676; w1[101]=0.07613102848; w1[102]=-0.008889856972; w1[103]=0.1469267586;
+w1[104]=0.1360073358; w1[105]=0.172768192; w1[106]=0.2402937411; w1[107]=0.1989851646; w1[108]=0.03634984381; w1[109]=0.0234073505; w1[110]=-0.04280821811; w1[111]=0.04155199556;
+w1[112]=0.2145944223; w1[113]=0.1658175105; w1[114]=0.1389857443; w1[115]=-0.1386411863; w1[116]=-0.1479380113; w1[117]=0.1826043334; w1[118]=0.2556663039; w1[119]=0.2181134004;
+w1[120]=0.1987977161; w1[121]=0.09659101776; w1[122]=-0.07474621504; w1[123]=-0.1425342629; w1[124]=-0.1543987255; w1[125]=-0.119950074; w1[126]=0.08231193898; w1[127]=-0.05346688104;
+w1[128]=-0.2028809036; w1[129]=0.08853579753; w1[130]=-0.03595865697; w1[131]=0.03859048638; w1[132]=-0.2232513745; w1[133]=-0.1181425395; w1[134]=-0.04943273986; w1[135]=-0.177213095;
+w1[136]=-0.1274858889; w1[137]=-0.1229626664; w1[138]=-0.1432012546; w1[139]=-0.01046667126; w1[140]=-0.1133004629; w1[141]=-0.02535902717; w1[142]=0.05663727882; w1[143]=-0.1779998698;
+w1[144]=0.1545632772; w1[145]=-0.1593843193; w1[146]=-0.2911182155; w1[147]=0.3024626862; w1[148]=0.1401074699; w1[149]=0.08332199229; w1[150]=0.1083625136; w1[151]=-0.3625987573;
+w1[152]=-0.06867411265; w1[153]=-0.2556745724; w1[154]=-0.06193231365; w1[155]=-0.09055268033; w1[156]=-0.1500190999; w1[157]=-0.03105801875; w1[158]=-0.09715977428; w1[159]=-0.2077443402;
+w1[160]=0.1217349893; w1[161]=-0.1483493651; w1[162]=-0.08589198636; w1[163]=0.2150343153; w1[164]=0.1319221228; w1[165]=-0.1367735271; w1[166]=-0.3016715089; w1[167]=-0.2470106262;
+w1[168]=-0.1787042922; w1[169]=0.1378816802; w1[170]=0.1184705969; w1[171]=0.08006714731; w1[172]=0.4049339826; w1[173]=-0.01309774152; w1[174]=-0.3036005803; w1[175]=-0.196394043;
+w1[176]=0.03614677413; w1[177]=0.08809256458; w1[178]=-0.07676867359; w1[179]=0.2542326337; w1[180]=-0.2547608868; w1[181]=-0.4941950828; w1[182]=0.01347993757; w1[183]=0.2517876132;
+w1[184]=-0.02756682867; w1[185]=-0.1224983141; w1[186]=0.172802163; w1[187]=-0.1288449139; w1[188]=-0.4324877218; w1[189]=-0.2204628533; w1[190]=-0.4601110447; w1[191]=-0.3703326946;
+w1[192]=-0.4247721574; w1[193]=-0.2075066484; w1[194]=-0.02209364036; w1[195]=-0.06455113366; w1[196]=-0.08825995128; w1[197]=0.3543630171; w1[198]=-0.2538526182; w1[199]=-0.2427271892;
+w1[200]=-0.03342347285; w1[201]=-0.4135929969; w1[202]=-0.1501386946; w1[203]=-0.2431006167; w1[204]=0.1056203306; w1[205]=-0.1443243493; w1[206]=-0.4137535077; w1[207]=0.3226979617;
+w1[208]=-0.1820320124; w1[209]=0.4300264986; w1[210]=0.1065811816; w1[211]=-0.1941072925; w1[212]=0.01205947584; w1[213]=-0.5024331123; w1[214]=-0.1271784393; w1[215]=-0.08887054653;
+w1[216]=-0.00938188063; w1[217]=-0.4520717377; w1[218]=0.3290457758; w1[219]=0.5803349125; w1[220]=0.1497839844; w1[221]=0.28894174; w1[222]=-0.03819229689; w1[223]=-0.1888279344;
+w1[224]=-0.0272234407; w1[225]=0.006054690948; w1[226]=-0.3169460918; w1[227]=0.3277538335; w1[228]=0.2673204268; w1[229]=-0.497442997; w1[230]=-0.2462864291; w1[231]=-0.3511753115;
+w1[232]=-0.04797088928; w1[233]=0.3237514458; w1[234]=-0.06699792676; w1[235]=-0.2056473429; w1[236]=0.01663956862; w1[237]=-0.1920226647; w1[238]=-0.4039631357; w1[239]=-0.1633685364;
+w1[240]=-0.2674686416; w1[241]=-0.06185763434; w1[242]=0.3569497794; w1[243]=0.1530167888; w1[244]=0.365884246; w1[245]=0.4056912013; w1[246]=-0.1823636853; w1[247]=-0.09370102895;
+w1[248]=0.1228787095; w1[249]=-0.3154266837; w1[250]=0.07540227341; w1[251]=-0.1520214723; w1[252]=0.3146690803; w1[253]=-0.0424068645; w1[254]=-0.1145838859; w1[255]=0.1994170146;
+w1[256]=0.1901946292; w1[257]=0.3539823462; w1[258]=0.2389657811; w1[259]=0.2684587273; w1[260]=-0.2759237146; w1[261]=-0.3619853989; w1[262]=-0.3470629794; w1[263]=0.180794536;
+w1[264]=0.2301257565; w1[265]=-0.1015213369; w1[266]=-0.1171884199; w1[267]=0.1046534963; w1[268]=-0.02449708067; w1[269]=0.3970594771; w1[270]=-0.03810102149; w1[271]=0.1236389505;
+w1[272]=-0.1958554685; w1[273]=-0.4051919827; w1[274]=-0.1820353871; w1[275]=-0.3459820197; w1[276]=0.1975325867; w1[277]=0.08519319079; w1[278]=-0.1101031313; w1[279]=-0.2318001824;
+w1[280]=-0.4164018275; w1[281]=0.01138982596; w1[282]=0.3543600543; w1[283]=-0.195912052; w1[284]=0.03963612862; w1[285]=0.2127696054; w1[286]=-0.4768070677; w1[287]=-0.07695928979;
+w1[288]=0.2258299263; w1[289]=-0.2226019743; w1[290]=0.5063555416; w1[291]=-0.3458361038; w1[292]=-0.1256741221; w1[293]=0.06131893914; w1[294]=-0.3851467223; w1[295]=0.007629701495;
+w1[296]=0.2759290066; w1[297]=0.04243071401; w1[298]=0.3813615436; w1[299]=-0.3505953071; w1[300]=0.2258990787; w1[301]=-0.2658711677; w1[302]=-0.2421176339; w1[303]=-0.4388862902;
+w1[304]=0.04645090763; w1[305]=0.3096675182; w1[306]=0.2565317766; w1[307]=-0.2366040404; w1[308]=0.1358915741; w1[309]=-0.1964797746; w1[310]=-0.08265930353; w1[311]=0.1597581774;
+w1[312]=0.0952720296; w1[313]=0.06377401491; w1[314]=0.08215603517; w1[315]=-0.4513646888; w1[316]=-0.1324893769; w1[317]=-0.374517189; w1[318]=-0.5946183583; w1[319]=0.3010466126;
+w1[320]=-0.3723793096; w1[321]=0.520580694; w1[322]=0.242493849; w1[323]=-0.1251327818; w1[324]=0.2539489808; w1[325]=-0.1369666174; w1[326]=0.4957521455; w1[327]=-0.06668648757;
+w1[328]=-0.021684505; w1[329]=-0.1220626316; w1[330]=0.3749590735; w1[331]=0.085528483; w1[332]=0.2906232584; w1[333]=0.1351260891; w1[334]=0.01182946116; w1[335]=0.2866560714;
+w1[336]=-0.1153699499; w1[337]=-0.1186419819; w1[338]=0.1428365454; w1[339]=-0.5314989757; w1[340]=-0.06550781841; w1[341]=-0.2597561583; w1[342]=-0.7436525567; w1[343]=-0.09962122173;
+w1[344]=-0.1953701853; w1[345]=0.5892100536; w1[346]=-0.3232368524; w1[347]=-0.2238943575; w1[348]=0.3315920026; w1[349]=0.5082801401; w1[350]=0.4642483213; w1[351]=-0.3959186286;
+w1[352]=-0.6084519961; w1[353]=-0.1900382487; w1[354]=0.1920446222; w1[355]=0.1545271682; w1[356]=0.1825781849; w1[357]=-0.2711021518; w1[358]=-0.0477809848; w1[359]=0.002858984323;
+w1[360]=-0.5003735762; w1[361]=0.05072718685; w1[362]=0.2382582389; w1[363]=-0.08618527178; w1[364]=-0.05082032348; w1[365]=-0.1411675399; w1[366]=-0.2854090566; w1[367]=0.2358812182;
+w1[368]=0.6357975665; w1[369]=-0.16149708; w1[370]=-0.003803807196; w1[371]=-0.1786183534; w1[372]=0.09473799179; w1[373]=0.217491731; w1[374]=0.4623236778; w1[375]=-0.3882182782;
+w1[376]=-0.04463000462; w1[377]=-0.5075710782; w1[378]=-0.2672314736; w1[379]=-0.3288618104; w1[380]=-0.4711285975; w1[381]=-0.1446239314; w1[382]=-0.2350647249; w1[383]=0.1603302274;
+w1[384]=0.04991877338; w1[385]=-0.2591640564; w1[386]=-0.1548853224; w1[387]=0.2173451476; w1[388]=-0.2576893652; w1[389]=-0.2598426674; w1[390]=-0.3985680573; w1[391]=0.4409611721;
+w1[392]=0.6436225896; w1[393]=-0.3919754164; w1[394]=-0.4660260422; w1[395]=0.4470710559; w1[396]=-0.2415322485; w1[397]=0.3362452396; w1[398]=-0.2498823886; w1[399]=0.01447363472;
+w1[400]=-0.1584872194; w1[401]=-0.09222083251; w1[402]=-0.01374568168; w1[403]=-0.2177146209; w1[404]=-0.1777690046; w1[405]=0.3340871137; w1[406]=0.07240480628; w1[407]=0.3203298081;
+b1[0]=0.2645650872; b1[1]=0.03705062764; b1[2]=-0.08786299931; b1[3]=-0.3515666454; b1[4]=0.07973775231; b1[5]=0.07669799663; b1[6]=0.02055244458; b1[7]=0.1677447279;
+b1[8]=-0.5826022023; b1[9]=-0.05599187789; b1[10]=0.4016072357; b1[11]=0.1373923843; b1[12]=-0.3936237744; b1[13]=0.00940336211; b1[14]=0.210055268; b1[15]=-0.04907069841;
+b1[16]=-0.02628743103; b1[17]=0.0392018533; b1[18]=-0.2143183458; b1[19]=-0.03930223952; b1[20]=-0.05936116471; b1[21]=0.0880769516; b1[22]=-0.09579466513; b1[23]=-0.4543156378;
+w2[0]=-0.6059701538; w2[1]=0.003547184108; w2[2]=0.3179338628; w2[3]=0.1243376327; w2[4]=-0.08259503452; w2[5]=-0.189287266; w2[6]=-0.01413409235; w2[7]=0.1350388782;
+w2[8]=-0.4365247992; w2[9]=0.2916204712; w2[10]=0.09433213966; w2[11]=-0.4401276266; w2[12]=-0.09714282791; w2[13]=-0.1368599638; w2[14]=-0.1574482377; w2[15]=0.2349513233;
+w2[16]=-0.5898018441; w2[17]=-0.01623545932; w2[18]=-0.3151827391; w2[19]=-0.1453033022; w2[20]=-0.381027365; w2[21]=0.1218343822; w2[22]=-0.4188375332; w2[23]=-0.2463383116;
+w2[24]=0.2455396716; w2[25]=-0.4190725248; w2[26]=-0.09595657321; w2[27]=0.4022338879; w2[28]=-0.08625355465; w2[29]=-0.08866054211; w2[30]=0.0430121119; w2[31]=0.3351669131;
+w2[32]=0.6040858825; w2[33]=0.1139390438; w2[34]=0.2348343573; w2[35]=0.1280183168; w2[36]=0.4404984948; w2[37]=0.1644465279; w2[38]=0.3123655137; w2[39]=-0.4957172141;
+w2[40]=0.4211320953; w2[41]=-0.3513372187; w2[42]=-0.5090083359; w2[43]=0.05136609779; w2[44]=-0.3167374625; w2[45]=-0.3897228616; w2[46]=0.1350002369; w2[47]=-0.1973079092;
+w2[48]=-0.4182201732; w2[49]=-0.1852310207; w2[50]=0.1085824726; w2[51]=-0.07269636856; w2[52]=0.1266361099; w2[53]=-0.03560057547; w2[54]=-0.004004113913; w2[55]=0.2340458174;
+w2[56]=-0.1129246092; w2[57]=-0.336551242; w2[58]=0.2880935229; w2[59]=0.1304151854; w2[60]=-0.193157138; w2[61]=-0.1087906291; w2[62]=0.3344364808; w2[63]=0.1205286356;
+w2[64]=0.1392472272; w2[65]=0.4715694606; w2[66]=0.2097646998; w2[67]=0.7071378591; w2[68]=0.01049373137; w2[69]=-0.5809708605; w2[70]=-0.2735110701; w2[71]=-0.2380859238;
+w2[72]=-0.18698187; w2[73]=0.1973720148; w2[74]=-0.1006276085; w2[75]=0.1772113928; w2[76]=0.2639362928; w2[77]=-0.1266121301; w2[78]=-0.3403837776; w2[79]=0.06275988877;
+w2[80]=-0.1364552031; w2[81]=-0.1732481641; w2[82]=-0.4816473008; w2[83]=-0.3818244659; w2[84]=0.1710536394; w2[85]=-0.06207590678; w2[86]=-0.2923856234; w2[87]=-0.394105792;
+w2[88]=-0.05804685982; w2[89]=0.3133800779; w2[90]=-0.1513066507; w2[91]=-0.504994659; w2[92]=0.4943577687; w2[93]=0.02882010482; w2[94]=0.4936213007; w2[95]=0.0001784058203;
+w2[96]=0.4389508461; w2[97]=-0.3668759763; w2[98]=0.1650674113; w2[99]=-0.6209298606; w2[100]=0.6542937366; w2[101]=-0.2269449808; w2[102]=0.3265280673; w2[103]=-0.2617450793;
+w2[104]=-0.1480495712; w2[105]=-0.1912183847; w2[106]=0.01033534678; w2[107]=-0.04810475415; w2[108]=0.1105832789; w2[109]=0.2084159333; w2[110]=-0.2792925917; w2[111]=0.6251056781;
+w2[112]=-0.6009095501; w2[113]=-0.512929914; w2[114]=-0.02444891393; w2[115]=0.345236069; w2[116]=0.1703876197; w2[117]=0.2633133058; w2[118]=0.5280751164; w2[119]=-0.4371941023;
+w2[120]=-0.4730502422; w2[121]=0.3296433073; w2[122]=0.2654754655; w2[123]=0.5137487814; w2[124]=-0.5121950863; w2[125]=-0.1837783065; w2[126]=-0.2681687563; w2[127]=0.09632650679;
+w2[128]=-0.4143184838; w2[129]=0.3419500208; w2[130]=0.2473988621; w2[131]=-0.07673608973; w2[132]=0.2181459468; w2[133]=0.1382093172; w2[134]=-0.006983093407; w2[135]=-0.1059555174;
+w2[136]=0.29467952; w2[137]=-0.246681971; w2[138]=-0.5266702059; w2[139]=-0.5372930843; w2[140]=-0.2473414311; w2[141]=-0.137367457; w2[142]=-0.1764486364; w2[143]=-0.08270523537;
+w2[144]=-0.149996265; w2[145]=0.1468193862; w2[146]=0.2282381935; w2[147]=0.1990095695; w2[148]=-0.3265417901; w2[149]=0.2189823191; w2[150]=0.1007344735; w2[151]=-0.1975252267;
+w2[152]=0.04047452063; w2[153]=-0.3168503099; w2[154]=0.1729091021; w2[155]=-0.1937061235; w2[156]=0.1291566936; w2[157]=-0.2133232045; w2[158]=-0.5741129225; w2[159]=-0.07717835716;
+w2[160]=0.3989780437; w2[161]=-0.5371379447; w2[162]=-0.1244268137; w2[163]=-0.2779370636; w2[164]=0.2113376432; w2[165]=0.3525283521; w2[166]=0.2557025087; w2[167]=-0.1671577733;
+w2[168]=-0.2455673653; w2[169]=-0.3677963354; w2[170]=-0.4567390959; w2[171]=0.1990210769; w2[172]=-0.4789638894; w2[173]=-0.1386403815; w2[174]=0.4439190182; w2[175]=-0.3777387322;
+w2[176]=0.3133601552; w2[177]=0.3109654567; w2[178]=0.161237706; w2[179]=-0.4103734304; w2[180]=-0.07414846063; w2[181]=0.1528046902; w2[182]=0.06237271669; w2[183]=0.3650955905;
+w2[184]=0.3037371198; w2[185]=-0.3183597187; w2[186]=-0.3749348667; w2[187]=0.1958569929; w2[188]=-0.634416804; w2[189]=0.05690085563; w2[190]=-0.4148948456; w2[191]=0.07796972465;
+w2[192]=-0.05547309173; w2[193]=0.101408896; w2[194]=0.1172064127; w2[195]=0.1505656545; w2[196]=0.04867815932; w2[197]=-0.2013357872; w2[198]=-0.3541671507; w2[199]=-0.0543220229;
+w2[200]=0.06091170437; w2[201]=-0.3615001879; w2[202]=-0.5251055; w2[203]=0.2678411141; w2[204]=-0.2388353535; w2[205]=0.2923020344; w2[206]=0.5302098418; w2[207]=-0.05497849458;
+w2[208]=0.04519662182; w2[209]=-0.09239894838; w2[210]=0.1274775034; w2[211]=0.2922585954; w2[212]=0.256246496; w2[213]=-0.3222450227; w2[214]=0.2726858646; w2[215]=0.3742929066;
+w2[216]=-0.2354851278; w2[217]=-0.3295157448; w2[218]=0.05416017259; w2[219]=-0.03495303396; w2[220]=0.1972544316; w2[221]=0.07470845894; w2[222]=0.2150697069; w2[223]=0.2743595497;
+w2[224]=0.4514170549; w2[225]=0.03122681107; w2[226]=0.04249999797; w2[227]=-0.07949380699; w2[228]=0.1317863807; w2[229]=0.146002108; w2[230]=0.5162916981; w2[231]=0.2606136392;
+w2[232]=-0.5487710744; w2[233]=0.01230642747; w2[234]=-0.1063810556; w2[235]=0.3017345568; w2[236]=-0.2404558273; w2[237]=0.3052730835; w2[238]=-0.4125475626; w2[239]=-0.3801887373;
+w2[240]=-0.6608728887; w2[241]=0.03994502467; w2[242]=0.03377926579; w2[243]=0.5943200873; w2[244]=-0.6830596926; w2[245]=-0.1357877958; w2[246]=0.00626093719; w2[247]=-0.00134162009;
+w2[248]=0.006694512467; w2[249]=0.2346435149; w2[250]=-0.204050105; w2[251]=-0.3056159393; w2[252]=0.2800290252; w2[253]=0.2602604105; w2[254]=-0.1384055668; w2[255]=-0.1830397194;
+w2[256]=-0.1087616394; w2[257]=-0.5204934667; w2[258]=-0.02675562095; w2[259]=-0.100977287; w2[260]=-0.03187389729; w2[261]=-0.2470783934; w2[262]=-0.2718438293; w2[263]=-0.1146554854;
+w2[264]=-0.3117992658; w2[265]=0.3006121606; w2[266]=-0.3732358143; w2[267]=-0.05855533629; w2[268]=0.03434857889; w2[269]=-0.2726709469; w2[270]=0.09327338587; w2[271]=-0.1091125785;
+w2[272]=-0.3306732382; w2[273]=-0.03908759157; w2[274]=-0.06000515495; w2[275]=-0.3667622953; w2[276]=0.5729053686; w2[277]=0.1642591612; w2[278]=0.2106966382; w2[279]=-0.6155702531;
+w2[280]=0.03615802158; w2[281]=-0.4427422837; w2[282]=0.1893401198; w2[283]=-0.4343770555; w2[284]=0.240756967; w2[285]=0.3229506733; w2[286]=-0.03725132419; w2[287]=-0.3477001487;
+b2[0]=-0.1726831935; b2[1]=0.1646481375; b2[2]=0.0852724469; b2[3]=0.2603854841; b2[4]=0.3034998459; b2[5]=0.5086018746; b2[6]=-0.07624377963; b2[7]=0.005777064467;
+b2[8]=0.06903697573; b2[9]=0.3896699397; b2[10]=-0.07012898852; b2[11]=0.05559088076;
+w3[0]=-0.4092951091; w3[1]=0.06560133074; w3[2]=-0.791908285; w3[3]=0.4777552316; w3[4]=0.6463571247; w3[5]=0.3150667856; w3[6]=-0.2161130247; w3[7]=-0.8211772667;
+w3[8]=-0.2572303959; w3[9]=0.8271983326; w3[10]=0.3395222366; w3[11]=-0.735054805; w3[12]=0.5107234178; w3[13]=0.1926470157; w3[14]=0.5254019819; w3[15]=-0.1600177438;
+w3[16]=-0.2624399991; w3[17]=0.5199238895; w3[18]=-0.6931180935; w3[19]=0.6766783184; w3[20]=-0.5449280248; w3[21]=0.505844826; w3[22]=-0.06811515505; w3[23]=0.6353232664;
+w3[24]=0.02696344138; w3[25]=-0.266951778; w3[26]=0.8734909435; w3[27]=0.6963202445; w3[28]=-0.2135435825; w3[29]=0.3218620826; w3[30]=0.9173121879; w3[31]=-0.483943324;
+w3[32]=-0.3770937671; w3[33]=-0.909748744; w3[34]=0.6952112909; w3[35]=-0.04510277357; w3[36]=0.5818149141; w3[37]=-0.4170020599; w3[38]=0.09197172704; w3[39]=0.04066338716;
+w3[40]=-0.3917895358; w3[41]=-0.5697744303; w3[42]=0.71880823; w3[43]=0.3631675627; w3[44]=-0.6547711062; w3[45]=0.6813377327; w3[46]=-0.08681498503; w3[47]=0.4723229338;
+b3[0]=-0.2632689993; b3[1]=0.1547886039; b3[2]=-0.08495099388; b3[3]=-0.4866759538;
+cuts[0]=3400; cuts[1]=5500; cuts[2]=7500;
+// Five narrow, phase-preserving bell curves. Frequency-bin processing shares the existing FFT.
+bellfreq=383000; bellfreq[0]=180;bellfreq[1]=260;bellfreq[2]=380;bellfreq[3]=550;bellfreq[4]=730;
+bellenv=383016; bellcut=383032; bellweights=384000; bellbins=min(N/2-1,floor(1100*N/srate));
+memset(bellenv,0,5);memset(bellcut,0,5);
+j=0;loop(5,k=1;loop(bellbins,
+ f=k*srate/N; rr=f/bellfreq[j]; bx=3.8*(rr-1/rr); bellweights[j*(bellbins+1)+k]=1/(1+bx*bx);k+=1;);j+=1;);
+// Independent gain state, outside existing FFT and bell memory.
+prevGain=400000; evidenceBuf=405000;
+memset(prevGain,0,N/2+1); memset(evidenceBuf,0,N/2+1);
+// Fixed, smooth presence contour. Precomputed once; no per-bin logarithms in audio loop.
+clarityShape=410000; clarityBins=min(N/2-1,floor(4200*N/srate));
+memset(clarityShape,0,N/2+1); k=max(1,ceil(1200*N/srate));
+loop(max(0,clarityBins-k+1),
+ f=k*srate/N; ct=max(0,min(1,(f-1200)/1100)); ct=ct*ct*(3-2*ct);
+ cb=max(0,min(1,(4200-f)/1500)); cb=cb*cb*(3-2*cb);
+ clarityShape[k]=ct*cb;k+=1;);
+// Gradual tonal recovery uses independent slow confidence and fixed spectral contours.
+// No additional FFT, no external model. No boost on very weak/missing high-band evidence.
+toneShape=415000; toneShelf=420000; toneEnd=min(N/2-1,floor(16000*N/srate));
+memset(toneShape,0,N/2+1);memset(toneShelf,0,N/2+1);
+k=1;loop(toneEnd,
+ f=k*srate/N; rr=f/2400; toneShape[k]=1/(1+(.85*(rr-1/rr))^2);
+ tt=max(0,min(1,(f-1700)/3500));tt=tt*tt*(3-2*tt);
+ tf=max(0,min(1,(16000-f)/4000));toneShelf[k]=tt*tf;k+=1;);
+// Broad low-mid contour, low shelf and two bell widths, shared FFT.
+wideShape=425000; lowShelf=430000; wideBell=435000; specAvg=445000;
+memset(specAvg,0,N/2+1);memset(wideShape,0,N/2+1);memset(lowShelf,0,N/2+1);
+k=1;loop(toneEnd,
+ f=k*srate/N; rr=f/340; wideShape[k]=max(0,min(1,(f-110)/100))/(1+(.95*(rr-1/rr))^2);
+ lowShelf[k]=1/(1+(f/190)^4);k+=1;);
+j=0;loop(5,k=1;loop(bellbins,
+ f=k*srate/N;rr=f/bellfreq[j];wideBell[j*(bellbins+1)+k]=1/(1+(1.35*(rr-1/rr))^2);k+=1;);j+=1;);
+// Near-field tonal cues, not physical dereverberation. Precompute smooth contours.
+bodyShape=450000; focusShape=455000; airShape=460000; framePower=465000;
+memset(bodyShape,0,N/2+1);memset(focusShape,0,N/2+1);memset(airShape,0,N/2+1);memset(framePower,0,17);
+k=1;loop(toneEnd,
+ f=k*srate/N; rr=f/165; bodyShape[k]=max(0,min(1,(f-75)/45))/(1+(1.25*(rr-1/rr))^2);
+ rr=f/3900;focusShape[k]=1/(1+(1.15*(rr-1/rr))^2);
+ rr=f/7800;airShape[k]=1/(1+(.95*(rr-1/rr))^2)*max(0,min(1,(14000-f)/3000));k+=1;);
+edgeGuard=1; guardAttack=1-exp(-H/(srate*.035));guardRelease=1-exp(-H/(srate*.14));
+toneConf=0;toneUp=1-exp(-H/(srate*.20));toneDown=1-exp(-H/(srate*.32));
+activeCut=0; softconf=0;
+// Time constants in seconds, independent of the host sample rate.
+gaUp=1-exp(-H/(srate*.022)); gaDown=1-exp(-H/(srate*.038));
+confUp=1-exp(-H/(srate*.025)); confDown=1-exp(-H/(srate*.018));
+// Gentle late-tail model, shared FFT. Six broad subbands, linked stereo.
+// Delayed exponentially averaged power is a proxy, not a measured room IR.
+rvHist=470000; rvLate=470256; rvNow=470272; rvDb=470288; rvGroup=470304;
+rvNode=470320; rvIndex=471000; rvFrac=476000; rvTaper=481000;
+memset(rvHist,0,192);memset(rvLate,0,6);memset(rvDb,0,6);
+rvGroup[0]=1;rvGroup[1]=2;rvGroup[2]=3;rvGroup[3]=4;rvGroup[4]=7;rvGroup[5]=12;rvGroup[6]=17;
+rvNode[0]=375;rvNode[1]=750;rvNode[2]=1500;rvNode[3]=2800;rvNode[4]=4800;rvNode[5]=8000;
+rvDelay=max(1,min(31,floor(.055*srate/H+.5))); rvPos=0; rvFrames=0;rvPrev=0;rvMax=0;
+rvDecay=exp(-H/(srate*.085));rvAttack=1-exp(-H/(srate*.028));rvRelease=1-exp(-H/(srate*.018));
+rvEnd=min(N/2-1,floor(11000*N/srate));
+k=1;loop(rvEnd,
+ f=k*srate/N; j=0;loop(4,j<4 && f>rvNode[j+1]?(j+=1;););
+ rvIndex[k]=j;rvFrac[k]=max(0,min(1,log(f/rvNode[j])/log(rvNode[j+1]/rvNode[j])));
+ rvTaper[k]=max(0,min(1,(f-180)/180))*max(0,min(1,(11000-f)/3000));k+=1;);
+// Density is an additive gain correction on existing complex bins, never harmonic synthesis.
+// One linked envelope; broad curves avoid narrow harmonic tracking and modulation.
+denShape=486000; denCore=491000; denEdge=496000; denPeakShape=501000;
+memset(denShape,0,N/2+1);memset(denCore,0,N/2+1);memset(denEdge,0,N/2+1);
+denEnd=min(N/2-1,floor(4400*N/srate));
+k=1;loop(denEnd,
+ f=k*srate/N; dt=max(0,min(1,(f-100)/180))*max(0,min(1,(4400-f)/1400));
+ denShape[k]=dt;
+ rr=f/1050;denCore[k]=dt/(1+(.78*(rr-1/rr))^2);
+ rr=f/2550;denEdge[k]=dt/(1+(1.0*(rr-1/rr))^2);k+=1;);
+denPeakEnd=min(N/2-1,floor(14000*N/srate));
+memset(denPeakShape,0,N/2+1);k=1;loop(denPeakEnd,
+ f=k*srate/N;denPeakShape[k]=max(0,min(1,(f-60)/100))*max(0,min(1,(14000-f)/3000));k+=1;);
+denPeak=0;denPrev=0;denDb=denCoreDb=denEdgeDb=denPeakDb=0;
+denDecay=exp(-H/(srate*.85));denAtk=1-exp(-H/(srate*.032));denRel=1-exp(-H/(srate*.025));
+denCoreA=1-exp(-H/(srate*.060));denEdgeA=1-exp(-H/(srate*.025));denPkA=1-exp(-H/(srate*.012));denPkR=1-exp(-H/(srate*.045));
+// Open-air contours: a broad low-mid cut and two broad high-band corrections.
+// Linked, slow control; no independent bin gain tracking or synthetic harmonics.
+openMudShape=506000;openPresShape=511000;openAirShape=516000;
+memset(openMudShape,0,N/2+1);memset(openPresShape,0,N/2+1);memset(openAirShape,0,N/2+1);
+openEnd=min(N/2-1,floor(15000*N/srate));
+k=1;loop(openEnd,
+ f=k*srate/N;rr=f/390;openMudShape[k]=max(0,min(1,(f-175)/100))/(1+(1.0*(rr-1/rr))^2);
+ rr=f/4800;openPresShape[k]=max(0,min(1,(f-2300)/1200))/(1+(1.05*(rr-1/rr))^2);
+ rr=f/9200;openAirShape[k]=max(0,min(1,(f-4500)/1800))/(1+(.85*(rr-1/rr))^2)*max(0,min(1,(15000-f)/3000));k+=1;);
+openConf=0;openUp=1-exp(-H/(srate*.12));openDown=1-exp(-H/(srate*.24));
+// Adaptive core: spectral centroids and variance, not literal formant tracking.
+function fclip(x) (max(0,min(1,x)););
+function focusbell(f,c,q) local(r) (r=max(1,f)/c;1/(1+(q*(r-1/r))^2););
+// Band-limited polynomial residual; antiderivative for first-order ADAA.
+fC1=1050;fC2=2000;fQ1=1;fQ2=1.2;fG1=fG2=fCut=0;fGate=0;fA=1-exp(-H/(srate*.075));fR=1-exp(-H/(srate*.14));
+fEnd=min(N/2-1,floor(6500*N/srate)); fDamage=0;
+fHP=1-exp(-2*$pi*150/srate); fLP=1-exp(-2*$pi*min(3500,srate*.16)/srate);fDC=1-exp(-2*$pi*70/srate); fPost=1-exp(-2*$pi*min(7500,srate*.32)/srate);
+fEnv=0;fLong=0;fPeak=0;fDg=0;fMg=0;fLim=1;fWet=0;fGateSample=0;
+fEnvA=1-exp(-1/(srate*.022));fLongA=1-exp(-1/(srate*.65));fDecay=exp(-1/(srate*.45));fDgA=1-exp(-1/(srate*.009));fDgR=1-exp(-1/(srate*.10));fMgA=1-exp(-1/(srate*.28));fWetA=1-exp(-1/(srate*.065));fLimR=1-exp(-1/(srate*.075));fCeil=10^(-2.5/20);
+// Evidence memory: only usable speech updates the long-term profile.
+// Confidence is a DSP heuristic, not a new trained neural network.
+evMass=0;evR1=-24;evR2=-26;evMask=12;evC1=1050;evC2=2000;evQ1=1;evQ2=1.2;evReady=0;evWeight=0;evLocal=0;
+evA=1-exp(-H/(srate*.48));evFall=exp(-H/(srate*1.8));evReadyA=1-exp(-H/(srate*.12));
+// Independent evidence histories, robust clipped innovations, no new FFT.
+e17Mass1=0;e17Mass2=0;e17Dev1=5;e17Dev2=5;e17Rel1=0;e17Rel2=0;
+e17Floor=521000;e17Trust=521032;e17Index=522000;e17MinAge=0;e17NoiseA=1-exp(-H/(srate*2.5));e17NoiseDown=1-exp(-H/(srate*.07));
+memset(e17Floor,0,17);memset(e17Trust,0,17);k=1;j=0;loop(N/2-1,ff=k*srate/N;while(j<16 && ff>=edges[j+1])(j+=1;);e17Index[k]=j;k+=1;);
+// Delay frame control toward the center of the analysis window, not future dry audio.
+e17GateRing=527000;e17GatePos=0;e17GateLen=H;memset(e17GateRing,0,e17GateLen);
+e19Trim=0;e19TrimA=1-exp(-H/(srate*.045));e19TrimR=1-exp(-H/(srate*.12));
+e17Tail=0;e17TailA=1-exp(-1/(srate*.04));
+// v20: causal periodicity analysis on box-averaged dry audio; linked stereo control.
+v20Buf=536000;v20Corr=537000;v20Ring=538000;v20Prefix=543000;v20C1=1050;v20C2=2000;v20Pos=0;memset(v20Ring,0,H);
+v20Step=max(1,floor(srate/6000+.5));v20Fs=srate/v20Step;v20Count=floor(N/v20Step);
+v20Min=max(2,floor(v20Fs/400));v20Max=min(floor(v20Fs/65),floor(v20Count*.45));
+v20F0=0;v20Periodic=0;v20Voice=0;v20Gate=0;v20SA=1-exp(-H/(srate*.030));v20SR=1-exp(-H/(srate*.018));
+v20SampleGate=0;v20Atk=1-exp(-1/(srate*.045));v20Rel=1-exp(-1/(srate*.090));
+v20HP=1-exp(-2*$pi*500/srate);v20LP=1-exp(-2*$pi*min(2900,srate*.10)/srate);
+v20OHP=1-exp(-2*$pi*1800/srate);v20OLP=1-exp(-2*$pi*min(6800,srate*.22)/srate);
+v20Env=0;v20EnvA=1-exp(-1/(srate*.035));v20Drive=1;
+// Residual antiderivative: asymmetric quadratic/cubic, tangent continuation of F.
+// v22: fast speech-envelope tracking, conservative harmonic and edge weighting.
+v22C1=1050;v22C2=2000;v22Gate=0;v22A=1-exp(-H/(srate*.022));v22R=1-exp(-H/(srate*.015));
+// v23 final spectral budget. Precomputed wide, phase-preserving response shapes.
+v23BodyShape=550000;v23AirShape=555000;v23CoreShape=560000;
+v23B=0;v23H=0;v23M=0;v23A=1-exp(-H/(srate*.040));v23R=1-exp(-H/(srate*.055));
+k=1;loop(N/2-1,ff=k*srate/N;
+ v23BodyShape[k]=fclip((ff-60)/55)*fclip((750-ff)/250)*(.85*focusbell(ff,160,.7)+.60*focusbell(ff,330,.9));
+ v23AirShape[k]=fclip((ff-3000)/1400)*fclip((14000-ff)/3000)*(.80*focusbell(ff,6200,.75)+.45*focusbell(ff,9800,.85));
+ v23CoreShape[k]=fclip((ff-650)/350)*fclip((3800-ff)/850)*focusbell(ff,1750,.75);k+=1;);
+// v24: redistribute power within each protected band, not between bands.
+// Separate memory from all existing FFT buffers; N/2+1 <= 4097.
+v24Prev=565000;v24Now=570000;v24Score=575000;v24Weight=580000;v24Out=585000;
+memset(v24Prev,0,N/2+1);v24Ready=0;v24Avg=1-exp(-H/(srate*.065));v24Meter=0;
+v24Edges=590000;v24Edges[0]=80;v24Edges[1]=350;v24Edges[2]=750;v24Edges[3]=3000;v24Edges[4]=4500;v24Edges[5]=12000;
+// v24 linked micro-transient envelope, no additional delay. Dry signal controls wet gain.
+v24Fast=0;v24Slow=0;v24Transient=0;v24FA=1-exp(-1/(srate*.003));v24SA=1-exp(-1/(srate*.032));v24TA=1-exp(-1/(srate*.004));v24TR=1-exp(-1/(srate*.016));
+// Pitch confidence state and dry spectral interpolation.
+v25Db=590128;v25Cert=590256;v25Score=590384;
+v25PrevF0=0;v25Stable=0;v25Meter=0;v25Updates=0;v25Tilt=0;v25TiltNeed=0;v25A=1-exp(-H/(srate*.023));
+function v25interp(pos) local(ii,frac) (
+ pos=max(0,min(N/2-1,pos));ii=floor(pos);frac=pos-ii;
+ v24Now[ii]+frac*(v24Now[ii+1]-v24Now[ii]);
+);
+// v26: complex residual from neighboring measured partial phases. No additional FFT.
+v26L=591000;v26R=600000;v26P=609000;v26C=609128;v26K=609256;
+v26Meter=0;v26CountMeter=0;
+// v27: shared spectral residual, using only measured dry anchors. No extra FFT.
+v27L=610000;v27R=619000;v27Meter=0;v27V=0;v27U=0;
+// Dedicated memory after all prior buffers (v29Win ends below 636192).
+v31EP=640000;v31EQ=v31EP+v31W;v31GR=v31EQ+v31W;
+v31DL=v31GR+v31S;v31DR=v31DL+v31Delay;
+v31YL=v31DR+v31Delay;v31YR=v31YL+v31Delay;
+memset(v31EP,0,2*v31W+v31S+4*v31Delay);
+v31Floor=1e-10*v31W;v31P=v31Q=v31GS=0;v31I=v31J=v31K=0;v31Limit=5*log(10)/20;
+// Dry-only periodicity detector. Shared stereo confidence, calculated at ~4 kHz.
+// Linked phase-preserving restoration; no synthetic partials.
+v32Step=max(1,floor(srate/4000+.5));v32Fs=srate/v32Step;
+v32W=max(16,floor(.032*v32Fs+.5));v32H=max(1,floor(.004*v32Fs+.5));
+v32Lo=max(2,floor(v32Fs/500));v32Hi=min(floor(v32Fs/65),floor(v32W/2));
+v32BufL=v31YR+v31Delay;v32BufR=v32BufL+v32W;
+v32Tmp=v32BufR+v32W;v32Corr=v32Tmp+v32W;
+memset(v32BufL,0,3*v32W+v32Hi+2);
+v32Pos=v32Cnt=v32Hop=v32Target=v32State=0;
+v32HPL=v32HPR=v32SumL=v32SumR=0;
+v32HA=1-exp(-2*$pi*90/srate);v32CA=1-exp(-1/(.020*srate));
+v32Min=.06;v32Keep=v32Min;
+// Dedicated buffers, placed after periodicity analysis; 8192 FFT safe.
+v33Prefix=v32Corr+v32Hi+2;v33State=v33Prefix+N/2+2;
+memset(v33Prefix,0,N+3);v33A=1-exp(-H/(srate*.12));
+v34Trust=0;v34A=1-exp(-H/(srate*.25));
+v35Low=0;v35High=0;v35A=1-exp(-H/(srate*.25));
+v36Mask=v33State+N/2+2;memset(v36Mask,0,N/2+2);
+v36Lo=max(3,ceil(3500*N/srate));v36Hi=min(N/2-4,floor(10500*N/srate));
+// v37: dry-only ridge tracker. Separate previous/current buffers; no extra FFT/lookahead.
+v37Len=N/2+2;v37Old=v36Mask+v37Len;v37Age=v37Old+v37Len;v37Vel=v37Age+v37Len;
+v37New=v37Vel+v37Len;v37NA=v37New+v37Len;v37NV=v37NA+v37Len;v37Mask=v37NV+v37Len;v37State=v37Mask+v37Len;
+memset(v37Old,0,8*v37Len);v37Lo=max(7,ceil(3500*N/srate));v37Hi=min(N/2-8,floor(10500*N/srate));
+v37Atk=1-exp(-H/(srate*.012));v37Rel=1-exp(-H/(srate*.045));v37PrevPitch=0;
+// Seven broad 1 kHz bands. Relative energy cancels broadband level motion.
+v38E=v37State+v37Len;v38Base=v38E+7;v38Prev=v38Base+7;v38Persist=v38Prev+7;v38Mask=v38Persist+7;
+memset(v38E,0,35);v38Ready=0;v38BaseA=1-exp(-H/(srate*.22));v38Atk=1-exp(-H/(srate*.045));v38Rel=1-exp(-H/(srate*.16));
+// v39: cache invariant bin geometry at init. No allocation in sample loop.
+v39Len=N/2+2;v39Lo=v38Mask+7;v39Hi=v39Lo+v39Len;v39Taper=v39Hi+v39Len;
+v39Blend=v39Taper+v39Len;v39Air=v39Blend+v39Len;v39Cross=v39Air+v39Len;
+v39Core=v39Cross+v39Len;v39Upper=v39Core+v39Len;v39Pos=v39Upper+v39Len;v39Edge=v39Pos+v39Len;
+k=1;loop(N/2-1,
+ v39F=k*srate/N;v39Rad=max(3,floor(max(140,v39F*.10)*N/srate+.5));
+ v39Lo[k]=max(1,k-v39Rad);v39Hi[k]=min(N/2-1,k+v39Rad);
+ v39Taper[k]=fclip((v39F-50)/100)*fclip((16000-v39F)/4000);
+ v39B=fclip((v39F-3000)/2500);v39Blend[k]=v39B*v39B*(3-2*v39B);
+ v39B=fclip((v39F-6000)/2500);v39Air[k]=v39B*v39B*(3-2*v39B);
+ v39B=fclip((v39F-5500)/2000);v39Cross[k]=v39B*v39B*(3-2*v39B);
+ v39Core[k]=fclip((v39F-650)/450)*fclip((4000-v39F)/1100);
+ v39Upper[k]=fclip((v39F-3500)/1300)*fclip((10500-v39F)/1800);
+ v39Pos[k]=max(0,min(6,(v39F-4000)/1000));v39Edge[k]=fclip((v39F-3500)/500)*fclip((10500-v39F)/500);
+ k+=1;);
+// Peak-neighborhood test, independent of absolute harmonic phase/grid.
+function v36Peak(pos) (max(v25interp(pos-1),max(v25interp(pos),v25interp(pos+1))));
+// Local harmonic-to-interharmonic contrast, averaged across MANY partials.
+function v35Support(lo,hi,f0,core) local(h,last,pos,step,peak,gap,score,count,pr,ev) (
+ step=f0*N/srate;h=max(2,ceil(lo/f0));last=floor(min(hi,srate*.47)/f0);score=0;count=0;
+ loop(max(0,last-h+1),
+  pos=h*step;peak=v25interp(pos);gap=.5*(v25interp(pos-.5*step)+v25interp(pos+.5*step));
+  pr=peak/(gap+max(1e-18,core*1e-9));
+  ev=fclip((pr-1.5)/3.5)*fclip((peak/(max(core,1e-18)*1e-7)-1)/4);
+  score+=ev;count+=1;h+=1;
+ );count>=5?score/count:0;
+);
+
+
+// Cache invariant bell geometry; dynamic speaker-specific curves remain adaptive.
+v40Static=v39Edge+v39Len;
+v40Bell0=v40Static+0*v39Len;k=1;loop(N/2-1,v40Bell0[k]=focusbell(k*srate/N,170,.8);k+=1;);
+v40Bell1=v40Static+1*v39Len;k=1;loop(N/2-1,v40Bell1[k]=focusbell(k*srate/N,1750,.75);k+=1;);
+v40Bell2=v40Static+2*v39Len;k=1;loop(N/2-1,v40Bell2[k]=focusbell(k*srate/N,1900,.65);k+=1;);
+v40Bell3=v40Static+3*v39Len;k=1;loop(N/2-1,v40Bell3[k]=focusbell(k*srate/N,1900,.72);k+=1;);
+v40Bell4=v40Static+4*v39Len;k=1;loop(N/2-1,v40Bell4[k]=focusbell(k*srate/N,200,.95);k+=1;);
+v40Bell5=v40Static+5*v39Len;k=1;loop(N/2-1,v40Bell5[k]=focusbell(k*srate/N,3650,.85);k+=1;);
+v40Bell6=v40Static+6*v39Len;k=1;loop(N/2-1,v40Bell6[k]=focusbell(k*srate/N,410,1.0);k+=1;);
+v40Bell7=v40Static+7*v39Len;k=1;loop(N/2-1,v40Bell7[k]=focusbell(k*srate/N,480,.95);k+=1;);
+v40Bell8=v40Static+8*v39Len;k=1;loop(N/2-1,v40Bell8[k]=focusbell(k*srate/N,490,1.0);k+=1;);
+v40Bell9=v40Static+9*v39Len;k=1;loop(N/2-1,v40Bell9[k]=focusbell(k*srate/N,6500,.90);k+=1;);
+v40Bell10=v40Static+10*v39Len;k=1;loop(N/2-1,v40Bell10[k]=focusbell(k*srate/N,7200,.82);k+=1;);
+
+@block
+quality=slider2;
+@sample
+// Dry path delayed D samples, aligned with the causal tail-only synthesis.
+rawL=spl0; rawR=spl1;
+v29Dry=(wr+N-D)%N;dryL=ringL[v29Dry]; dryR=ringR[v29Dry];
+v40RingPower+=.5*(rawL*rawL+rawR*rawR-ringL[wr]^2-ringR[wr]^2);
+ringL[wr]=rawL; ringR[wr]=rawR;
+wr+=1; wr>=N?wr=0;
+wetL=olaL[op]; wetR=olaR[op]; olaL[op]=0; olaR[op]=0;
+mixamt+=sm*(slider1/100-mixamt);
+slider1==0 && mixamt<.00001 ? mixamt=0;
+// Preserve the dry path, with additive headroom protection only on the generated signal.
+addL=wetL*mixamt; addR=wetR*mixamt;
+// Linked phase-preserving restoration; no synthetic partials.
+v30AddL=addL;v30AddR=addR;
+v30Ceil=max(.98,max(abs(dryL),abs(dryR)));v30Head=1;
+v30AddL>0?(v30Head=min(v30Head,max(0,v30Ceil-dryL)/v30AddL);):v30AddL<0?(v30Head=min(v30Head,max(0,v30Ceil+dryL)/(-v30AddL)););
+v30AddR>0?(v30Head=min(v30Head,max(0,v30Ceil-dryR)/v30AddR);):v30AddR<0?(v30Head=min(v30Head,max(0,v30Ceil+dryR)/(-v30AddR)););
+spl0=dryL+v30AddL*v30Head;spl1=dryR+v30AddR*v30Head;
+hop+=1;
+hop>=H ? (
+ hop=0;v27Meter=0;v27V=0;v27U=0;
+ // Analysis spectrum, same Hann and mean-bin-power feature definition as training.
+ v40Rebase+=1;v40Rebase>=128 ? (v40Rebase=0;v40RingPower=0;i=0;loop(N,v40RingPower+=.5*(ringL[i]^2+ringR[i]^2);i+=1;););
+ en=max(0,v40RingPower)/N;
+ en>0.0000001 && srate>=32000 && (slider1>0 || mixamt>0) ? (
+  i=0;loop(N,ix=wr+i;ix>=N?ix-=N;workL[2*i]=ringL[ix]*win[i];workL[2*i+1]=ringR[ix]*win[i];i+=1;);
+  fft(workL,N); fft_permute(workL,N);
+  frames+=1; ag=frames==1?1:.055;
+  v24Now[0]=.5*(workL[0]^2+workL[1]^2);v24Now[N/2]=.5*(workL[N]^2+workL[N+1]^2);
+  k=1;loop(N/2-1, q=N-k;v24Now[k]=.25*(workL[2*k]^2+workL[2*k+1]^2+workL[2*q]^2+workL[2*q+1]^2);k+=1;);
+
+  i=0;loop(17,
+   lo=floor(edges[i]*N/srate); hi=min(N/2,floor(edges[i+1]*N/srate)); hi=max(lo+1,hi);
+   k=lo; sum=0; loop(hi-lo, sum+=v24Now[k]; k+=1;);
+   framePower[i]=sum/(hi-lo);power[i]+=ag*(framePower[i]-power[i]); i+=1;
+  );
+  ref=0; i=0;loop(6,ref=max(ref,power[i]);i+=1;); ref=max(0.000000000001,ref);
+  i=0;loop(17,feat[i]=max(-85,min(5,4.342944819*log(max(0.0000000001,power[i]/ref)))); i+=1;);
+  v40Feat=382256;i=0;loop(17,v40Feat[i]=(feat[i]-meanv[i])/max(.000001,scalev[i]);i+=1;);
+  j=0;loop(24, z=b1[j];i=0;loop(17,z+=w1[i*24+j]*v40Feat[i];i+=1;);h1[j]=nt(z);j+=1;);
+  j=0;loop(12,z=b2[j];i=0;loop(24,z+=w2[i*12+j]*h1[i];i+=1;);h2[j]=nt(z);j+=1;);
+  zmax=-1000;j=0;loop(4,z=b3[j];i=0;loop(12,z+=w3[i*4+j]*h2[i];i+=1;);prob[j]=z;zmax=max(zmax,z);j+=1;);
+  zsum=0;j=0;loop(4,prob[j]=exp(prob[j]-zmax);zsum+=prob[j];j+=1;);j=0;loop(4,prob[j]/=max(.000001,zsum);j+=1;);
+  // Persistent spectrum for resonance detection, not instantaneous harmonic notches.
+  k=1;loop(bellbins,
+   pp=v24Now[k];
+   specAvg[k]+=ag*(pp-specAvg[k]);k+=1;);
+  // Limit only the added close-presence boost on high-frequency transients.
+  instHi=framePower[11]+framePower[12]+framePower[13]+framePower[14];
+  instMid=framePower[4]+framePower[5]+framePower[6];
+  avgHi=power[11]+power[12]+power[13]+power[14];avgMid=power[4]+power[5]+power[6];
+  guardDb=4.342944819*log(max(1e-12,(instHi+1e-12)/(instMid+1e-12)*(avgMid+1e-12)/(avgHi+1e-12)));
+  guardTarget=1-.8*max(0,min(1,(guardDb-5)/12));
+  edgeGuard+=(guardTarget<edgeGuard?guardAttack:guardRelease)*(guardTarget-edgeGuard);
+  broadMud=max(0,min(1,(feat[1]-feat[3]-12)/10));
+  shelfMud=max(0,min(1,(feat[0]-feat[1]-5)/10));
+  // Independent sharp-edge check: protect naturally dark voices and existing full-band speech.
+  desired[0]=max(0,min(1,(feat[5]-feat[8]-17)/18))*max(0,min(1,(feat[5]+58)/13));
+  desired[1]=max(0,min(1,(feat[9]-feat[12]-17)/18))*max(0,min(1,(feat[9]+58)/13));
+  desired[2]=max(0,min(1,(feat[12]-feat[15]-17)/18))*max(0,min(1,(feat[12]+58)/13));
+  // A brick-wall cutoff leaves no usable spectral shoulder. Do not boost FFT leakage.
+  desired[0]*=max(0,min(1,(feat[7]-feat[5]+45)/18));
+  desired[1]*=max(0,min(1,(feat[11]-feat[9]+45)/18));
+  desired[2]*=max(0,min(1,(feat[14]-feat[12]+45)/18));
+  detected=0; meter=0; j=0;loop(3,
+   q=frames>=12?desired[j]*max(0,min(1,(prob[j]-.80)/.18)):0;
+   strength[j]+=(q>strength[j]?.12:.24)*(q-strength[j]);
+   strength[j]>.12?(desired[j]>0.2?holdcount[j]=min(8,holdcount[j]+1):holdcount[j]=0;):holdcount[j]=0;
+   holdcount[j]>=8 && strength[j]>meter?(meter=strength[j];detected=cuts[j];); j+=1;
+  );
+  // Recover attenuated information with its original complex phase. No bin translation.
+  // The cap and taper prevent amplifying the codec/noise floor or inventing partials.
+  // Smooth the confidence gate; never synthesize missing bins.
+  meter>.0001 && detected!=activeCut ? (
+   activeCut=detected; softconf=0; memset(prevGain,0,N/2+1);
+  );
+  q=detected==activeCut?meter:0;
+  softconf+=(q>softconf?confUp:confDown)*(q-softconf);
+  // Conservative heuristic: broad slope with residual treble, not a sharp cutoff.
+  // The MLP above remains unchanged; the new branch is an adaptive DSP detector.
+  midT=(feat[4]+feat[5]+feat[6])/3;
+  highT=(feat[11]+feat[12]+feat[13]+feat[14])/4;
+  sharpT=max(desired[0],max(desired[1],desired[2]));
+  toneTarget=frames>=12?max(0,min(1,(-midT-28)/9))*max(0,min(1,(midT-highT-10)/10))*max(0,min(1,(highT+77)/12))*(1-sharpT):0;
+  toneConf+=(toneTarget>toneConf?toneUp:toneDown)*(toneTarget-toneConf);
+  sharpActive=activeCut>0 && (softconf>.0001 || meter>.0001);
+  toneUse=max(0,(toneConf-.12)/.88)*(1-max(sharpT,max(meter,softconf)));
+  // Estimate a delayed decaying power envelope. Only downward, non-onset regions
+  // receive a mild cut. The spectral floor is never gated to zero.
+  rvRead=rvPos-rvDelay;rvRead<0?rvRead+=32;
+  rvSum=0;rvSumLate=0;j=0;loop(6,
+   k=rvGroup[j];rvP=0;loop(rvGroup[j+1]-k,rvP+=framePower[k];k+=1;);
+   rvP/=rvGroup[j+1]-rvGroup[j];rvNow[j]=rvP;
+   rvLate[j]=rvDecay*rvLate[j]+(1-rvDecay)*rvHist[rvRead*6+j];rvHist[rvPos*6+j]=rvP;
+   rvSum+=rvP;rvSumLate+=rvLate[j];j+=1;);
+  rvPos=(rvPos+1)%32;rvFrames+=1;
+  rvDrop=max(0,min(1,(.80-rvSum/max(1e-12,rvSumLate))/.65));
+  rvOnset=max(0,min(1,(1.25-rvSum/max(1e-12,rvPrev))/.40));
+  rvGate=rvFrames>rvDelay+6?rvDrop*rvOnset:0;rvPrev=rvSum;rvMax=0;
+  j=0;loop(6,
+   rvRatio=rvNow[j]/max(1e-12,rvLate[j]);
+   rvTarget=(quality?2.4:1.2)*rvGate*max(0,min(1,(.75-rvRatio)/.60));
+   rvDb[j]+=(rvTarget>rvDb[j]?rvAttack:rvRelease)*(rvTarget-rvDb[j]);
+   rvMax=max(rvMax,rvDb[j]);j+=1;);
+  // Approximate speech activity from relative level and midband dominance.
+  // No boost on very quiet frames, likely late tails, or strong sibilant frames.
+  denPeak=max(en,denPeak*denDecay);
+  denDrop=max(0,-4.342944819*log(max(1e-12,en/max(1e-12,denPeak))));
+  denActive=max(0,min(1,(29-denDrop)/12))*max(0,min(1,(en-1e-7)/9e-7));
+  denVoice=max(0,min(1,(4.342944819*log(max(1e-12,(framePower[1]+framePower[2]+framePower[3]+1e-12)/(framePower[11]+framePower[12]+framePower[13]+framePower[14]+1e-12)))-3)/16));
+  denDamage=max(0,min(1,max(toneUse,max(meter,softconf))/.55));
+  denSafe=denActive*denVoice*denDamage*(1-rvGate)*(1-rvGate);
+  denRise=max(0,min(1,(4.342944819*log(max(1e-12,en/max(1e-12,denPrev)))-1)/7));denPrev=en;
+  denTarget=denSafe*min(quality?3.8:1.9,max(0,(denDrop-3)*(quality?.34:.20)));
+  denCoreTarget=denSafe*(quality?3.0:1.5);
+  denEdgeTarget=denSafe*denRise*edgeGuard*(quality?1.5:.75);
+  denDb+=(denTarget>denDb?denAtk:denRel)*(denTarget-denDb);
+  denCoreDb+=denCoreA*(denCoreTarget-denCoreDb);
+  denEdgeDb+=denEdgeA*(denEdgeTarget-denEdgeDb);
+  denPkTarget=denSafe*(quality?2.4:1.2)*max(0,min(1,(5-denDrop)/5));
+  denPeakDb+=(denPkTarget>denPeakDb?denPkA:denPkR)*(denPkTarget-denPeakDb);
+  denApply=denDb+denCoreDb+denEdgeDb+denPeakDb;
+  // Adaptive N/P direction: broad 2 kHz emphasis, with smaller 1 kHz core.
+  // Power-weighted centroid/width from the actual input spectrum, bounded and smoothed.
+  fAll=0;fP1=fP2=fM1=fM2=fV1=fV2=fLow=0;
+  k=max(1,ceil(80*N/srate));fHi=min(N/2-1,floor(9500*N/srate));
+  loop(max(0,fHi-k+1),
+   ff=k*srate/N;fp=v24Now[k];
+   fAll+=fp;ff<650?(fLow+=fp;);
+   ff>=750&&ff<=1450?(fP1+=fp;fM1+=fp*ff;fV1+=fp*ff*ff;);
+   ff>=1500&&ff<=2750?(fP2+=fp;fM2+=fp*ff;fV2+=fp*ff*ff;);k+=1;);
+  fDamage=fclip(max(toneUse,max(meter,softconf))/.55);
+  fSafe=denActive*fDamage*edgeGuard*(1-.65*rvGate);
+  fR1=4.342944819*log(max(1e-12,fP1/max(1e-12,fAll)));fR2=4.342944819*log(max(1e-12,fP2/max(1e-12,fAll)));
+  fT1=fP1>1e-12?fM1/fP1:1050;fT2=fP2>1e-12?fM2/fP2:2000;
+  fW1=sqrt(max(0,fV1/max(1e-12,fP1)-fT1*fT1));fW2=sqrt(max(0,fV2/max(1e-12,fP2)-fT2*fT2));
+  // Gather spectral cues from the unprocessed FFT, before selecting a correction.
+  
+  evMaskNow=4.342944819*log(max(1e-12,fLow/max(1e-12,fP1+fP2)));
+  // Estimate a conservative per-band floor from slowly rising minima. This is not a VAD or a denoiser.
+  e17MinAge+=H/srate;j=0;loop(17,
+   e17MinAge<=H/srate*1.01?(e17Floor[j]=framePower[j];):(
+    e17Floor[j]+=(framePower[j]<e17Floor[j]?e17NoiseDown:e17NoiseA)*(framePower[j]-e17Floor[j]););
+   e17Trust[j]=fclip((4.342944819*log(max(1e-12,framePower[j])/max(1e-12,e17Floor[j]))+2)/12);j+=1;);
+  e17Base=denActive*(1-rvGate)^2*edgeGuard;
+  e17W1=e17Base*fclip((fR1+42)/14);e17W2=e17Base*fclip((fR2+45)/16);
+  evWeight=(e17W1+e17W2)*.5;
+  e17Mass1=e17Mass1*evFall+e17W1*H/srate;e17Mass2=e17Mass2*evFall+e17W2*H/srate;
+  evMass=(e17Mass1+e17Mass2)*.5;
+  e17Rel1=fclip((e17Mass1-.045)/.16);e17Rel2=fclip((e17Mass2-.045)/.16);
+  evTarget=max(e17Rel1,e17Rel2);evReady+=evReadyA*(evTarget-evReady);
+  e17S1=evA*e17W1;e17S2=evA*e17W2;
+  e17Mass1<.09 && e17W1>.15?(e17S1=max(e17S1,.20*e17W1););
+  e17Mass2<.09 && e17W2>.15?(e17S2=max(e17S2,.20*e17W2););
+  e17Err1=fR1-evR1;e17Err2=fR2-evR2;
+  evR1+=e17S1*max(-10,min(10,e17Err1));evR2+=e17S2*max(-10,min(10,e17Err2));
+  e17Dev1+=e17S1*(min(18,abs(e17Err1))-e17Dev1);e17Dev2+=e17S2*(min(18,abs(e17Err2))-e17Dev2);
+  evMask+=evA*evWeight*max(-10,min(10,evMaskNow-evMask));
+  evC1+=e17S1*(max(800,min(1350,fT1))-evC1);evC2+=e17S2*(max(1550,min(2600,fT2))-evC2);
+  evQ1+=e17S1*(max(.75,min(1.6,fT1/(4.2*fW1+380)))-evQ1);evQ2+=e17S2*(max(.75,min(1.6,fT2/(4.2*fW2+380)))-evQ2);
+  e17L1=.20+.55*e17W1;e17L2=.20+.55*e17W2;
+  fC1+=fA*((1-e17L1)*evC1+e17L1*max(800,min(1350,fT1))-fC1);
+  fC2+=fA*((1-e17L2)*evC2+e17L2*max(1550,min(2600,fT2))-fC2);
+  fQ1+=fA*((1-e17L1)*evQ1+e17L1*max(.75,min(1.6,fT1/(4.2*fW1+380)))-fQ1);
+  fQ2+=fA*((1-e17L2)*evQ2+e17L2*max(.75,min(1.6,fT2/(4.2*fW2+380)))-fQ2);
+  evD1=.55*evR1+.45*fR1;evD2=.55*evR2+.45*fR2;evM=.55*evMask+.45*evMaskNow;
+  e17Cert1=e17Rel1*(1-.25*fclip((e17Dev1-5)/10));e17Cert2=e17Rel2*(1-.25*fclip((e17Dev2-5)/10));
+  fTG1=fSafe*e17Cert1*(.75+.25*e17W1)*fclip((fR1+38)/15)*fclip((-10-evD1)/15)*(quality?15:7.5);
+  fTG2=fSafe*e17Cert2*(.75+.25*e17W2)*fclip((fR2+40)/16)*fclip((-5-evD2)/16)*(quality?19:9.5);
+  fTC=fSafe*evReady*(.75+.25*evWeight)*fclip((evM-3)/16)*(quality?8:3.8);
+  fDamage*=evReady;
+  // Pitch estimation: normalized autocorrelation of decimated dry waveform.
+  // Use the louder channel, avoiding cancellation from stereo polarity.
+  v20Periodic=0;v20F0=0;
+  denActive>.10 && denDamage>.015 && v20Max>v20Min+2 ? (
+   v20El=0;v20Er=0;v20I=0;loop(v20Count,
+    v20Lsum=0;v20Rsum=0;v20J=0;loop(v20Step,
+     v20Ix=(wr+v20I*v20Step+v20J)%N;v20Lsum+=ringL[v20Ix];v20Rsum+=ringR[v20Ix];v20J+=1;);
+    v20Buf[v20I]=v20Lsum/v20Step;v20Buf[512+v20I]=v20Rsum/v20Step;
+    v20El+=v20Buf[v20I]^2;v20Er+=v20Buf[512+v20I]^2;v20I+=1;);
+   v20Offset=v20Er>v20El?512:0;v20Mean=0;v20I=0;loop(v20Count,v20Mean+=v20Buf[v20Offset+v20I];v20I+=1;);v20Mean/=v20Count;
+   v20I=0;v40PitchPrefix=575000;v40PitchPrefix[0]=0;loop(v20Count,v20Buf[v20Offset+v20I]-=v20Mean;v40PitchPrefix[v20I+1]=v40PitchPrefix[v20I]+v20Buf[v20Offset+v20I]^2;v20I+=1;);
+   v20Best=0;v20Lag=v20Min-1;loop(v20Max-v20Min+3,
+    v20A=v40PitchPrefix[v20Count-v20Lag];v20B=max(0,v40PitchPrefix[v20Count]-v40PitchPrefix[v20Lag]);v20AB=0;v20I=0;loop(v20Count-v20Lag,
+     v20AB+=v20Buf[v20Offset+v20I]*v20Buf[v20Offset+v20I+v20Lag];v20I+=1;);
+    v20Corr[v20Lag]=v20AB/sqrt(max(1e-20,v20A*v20B));
+    v20Lag>=v20Min && v20Lag<=v20Max?(v20Best=max(v20Best,v20Corr[v20Lag]););v20Lag+=1;);
+   v20Lag=v20Min;v20Pick=0;loop(v20Max-v20Min+1,
+    v20Pick==0 && v20Corr[v20Lag]>=max(.60,.92*v20Best) && v20Corr[v20Lag]>=v20Corr[v20Lag-1] && v20Corr[v20Lag]>=v20Corr[v20Lag+1]?(v20Pick=v20Lag;);v20Lag+=1;);
+   v20Pick>0?(v20Periodic=fclip((v20Corr[v20Pick]-.60)/.32);v22YL=v20Corr[v20Pick-1];v22YM=v20Corr[v20Pick];v22YR=v20Corr[v20Pick+1];v22Den=v22YL-2*v22YM+v22YR;
+    v22Offset=abs(v22Den)>1e-8?max(-.5,min(.5,.5*(v22YL-v22YR)/v22Den)):0;
+    v20F0=v20Fs/(v20Pick+v22Offset););
+  );
+  // Confidence rejects octave jumps and unstable pitch, without freezing a moving voice.
+  v25Target=0;
+  v20F0>0 && v25PrevF0>0 ? (v25Target=fclip((.18-abs(log(v20F0/v25PrevF0)))/.13)*v20Periodic;);
+  v25Stable+=(v25Target>v25Stable?v25A:.65)*(v25Target-v25Stable);
+  v25PrevF0=v20F0;
+  // Source trust: no synthetic frication, no tails, no needlessly colored clean voice.
+  v20Target=v20Periodic*denActive*denVoice*denDamage*edgeGuard*(1-rvGate)^2*(.35+.65*evReady);
+  v20Gate+=(v20Target>v20Gate?v20SA:v20SR)*(v20Target-v20Gate);
+  // Pitch-spaced power envelope: smooth over neighbouring partials to avoid chasing a single harmonic.
+  // Prefix sums give O(bins) formant-candidate searches. Blend with the stable evidence centroids.
+  v20C1+=fA*(fC1-v20C1);v20C2+=fA*(fC2-v20C2);
+  v20F0>0 && v20Gate>.02 ? (
+   v20Hi=min(N/2-1,ceil(3400*N/srate));v20Prefix[0]=0;v20I=1;loop(v20Hi,
+    v20P=2*v24Now[v20I];
+    v20Prefix[v20I]=v20Prefix[v20I-1]+v20P;v20I+=1;);
+   v20Radius=max(2,ceil(max(120,.72*v20F0)*N/srate));
+   v20J=0;loop(2,
+    v20Lo=ceil((v20J?1500:750)*N/srate);v20End=min(v20Hi,floor((v20J?2700:1450)*N/srate));
+    v20BestEnv=0;v20BestBin=0;v20I=max(1,v20Lo);loop(max(0,v20End-v20I+1),
+     v20A=max(1,v20I-v20Radius);v20B=min(v20Hi,v20I+v20Radius);
+     v20P=(v20Prefix[v20B]-v20Prefix[v20A-1])/max(1,v20B-v20A+1);
+     // Mild pre-emphasis removes the natural tilt bias without inverting a missing band.
+     v20P*=sqrt(v20I/max(1,v20Lo));v20P>v20BestEnv?(v20BestEnv=v20P;v20BestBin=v20I;);v20I+=1;);
+    v20BestBin>0?(v20Fc=v20BestBin*srate/N;v20J?(v20C2+=fA*v20Gate*.65*(v20Fc-v20C2);):(v20C1+=fA*v20Gate*.65*(v20Fc-v20C1);););v20J+=1;);
+  );
+  // Fast local centroids complement the slower speaker profile. Frication is not harmonic evidence.
+  v22Edge=1-fclip((4.342944819*log(max(1e-12,(framePower[11]+framePower[12]+framePower[13]+framePower[14]+1e-12)/(framePower[1]+framePower[2]+framePower[3]+1e-12)))+8)/12);
+  v22Target=v20Target*v22Edge*(1-.45*denRise);
+  v22Gate+=(v22Target>v22Gate?v22A:v22R)*(v22Target-v22Gate);
+  v22C1+=v22A*v20Periodic*fclip((fR1+42)/15)*(max(750,min(1450,fT1))-v22C1);
+  v22C2+=v22A*v20Periodic*fclip((fR2+45)/17)*(max(1500,min(2750,fT2))-v22C2);
+  v20Form1=v20Gate*fclip((fR1+42)/15)*fclip((-12-fR1)/15);
+  v20Form2=v20Gate*fclip((fR2+45)/17)*fclip((-10-fR2)/20);
+  fG1+=(fTG1>fG1?fA:fR)*(fTG1-fG1);fG2+=(fTG2>fG2?fA:fR)*(fTG2-fG2);fCut+=(fTC>fCut?fA:fR)*(fTC-fCut);
+  // Only gradual tonal damage with residual high-band evidence qualifies.
+  // Do not compound sharp-cut recovery. Gate by long-term tilt, not individual vowels.
+  openTilt=max(0,min(1,(midT-highT-12)/12));
+  openEvidence=max(0,min(1,(highT+76)/12));
+  openTarget=sharpActive?0:toneUse*openTilt*openEvidence;
+  openConf+=(openTarget>openConf?openUp:openDown)*(openTarget-openConf);
+  openUse=sharpActive?0:openConf;
+  openHighGuard=edgeGuard*(1-.65*rvGate);
+  openMud=max(.25,broadMud);
+
+  (slider1>0 || mixamt>0) && (sharpActive || toneUse>.002 || rvMax>.005 || denApply>.005 || openUse>.002 || fG1+fG2+fCut>.005) ? (
+   memset(netGain,0,N/2+1);
+   sharpActive ? (
+   cut=activeCut; conf=softconf;
+   start=max(1,floor(.72*cut*N/srate)); end=min(N/2-1,floor(1.66*cut*N/srate));
+   // Adjacent-bin evidence smoothing; original complex samples are untouched.
+   k=start-1;loop(max(0,end-start+3),
+    p=v24Now[k];
+    rel=p/max(1e-12,ref);
+    evidenceBuf[k]=max(0,min(1,(4.342944819*log(max(1e-12,rel))+72)/24)); k+=1;
+   );
+   k=start;loop(max(0,end-start+1),
+    f=k*srate/N; ratio=f/cut;
+    edge=max(0,min(1,(ratio-.80)/.17)); edge=edge*edge*(3-2*edge);
+    top=max(0,min(1,(1.66-ratio)/.28)); top=top*top*(3-2*top);
+    evidence=evidenceBuf[k]*.50+(evidenceBuf[k-1]+evidenceBuf[k+1])*.25;
+    targetGain=conf*edge*top*evidence*min(quality?55:20,(quality?2.16:1.98)*exp(18*log(ratio)));
+    prevGain[k]+=(targetGain>prevGain[k]?gaUp:gaDown)*(targetGain-prevGain[k]);
+    // Limit stale gain in a quiet bin without instantaneous hard gating.
+    gain=min(prevGain[k],(quality?55:20)*edge*top*min(1,.18+.82*evidence));
+    netGain[k]=gain; k+=1;
+   );
+   // Clarity: gentle additive correction of the preserved articulation band.
+   // Confidence is already time-smoothed; taper to zero before/near detected loss.
+   // One exponential per frame; fixed contour and original complex phase.
+   clarityAmp=exp(.11512925465*(quality?1.8:1.1)*conf)-1;
+   k=max(1,ceil(1200*N/srate)); loop(max(0,clarityBins-k+1),
+    f=k*srate/N; cp=max(0,min(1,(.98*cut-f)/(.20*cut))); cp=cp*cp*(3-2*cp);
+    cg=clarityAmp*clarityShape[k]*cp;
+    netGain[k]+=cg;k+=1;
+   );
+   // Estimate persistent narrow low-mid excess versus adjacent bands, not individual harmonics.
+   mud=max(0,min(1,(feat[1]-max(feat[2],feat[3])-4)/12));
+   j=0;loop(5,
+    fc=bellfreq[j]; mid=sidea=sideb=mc=ac=bc=0;
+    k=max(1,floor(fc*.60*N/srate)); last=min(bellbins,ceil(fc*1.55*N/srate));
+    loop(max(0,last-k+1),
+     rr=k*srate/(N*fc);
+     pp=v24Now[k];
+     rr>=.86 && rr<=1.16?(mid+=pp;mc+=1;):rr<.86?(sidea+=pp;ac+=1;):(sideb+=pp;bc+=1;);k+=1;
+    );
+    localref=sqrt(max(1e-12,sidea/max(1,ac))*max(1e-12,sideb/max(1,bc)));
+    prominence=4.342944819*log(max(1e-12,mid/max(1,mc))/max(1e-12,localref));
+    bellenv[j]+=.07*(max(-12,min(18,prominence))-bellenv[j]);
+    // Preserve the v0.4 tonal balance; reduce cuts on non-prominent bands.
+    target=(quality?4.0:2.6)*mud*max(meter,conf)*(.30+.70*max(0,min(1,(bellenv[j]+1.5)/8)));
+    bellcut[j]+=(target>bellcut[j]?.10:.18)*(target-bellcut[j]);j+=1;
+   );
+   k=max(1,ceil(100*N/srate));loop(max(0,bellbins-k+1),
+    f=k*srate/N; sumdb=0;j=0;loop(5,sumdb+=bellcut[j]*(bellweights[j*(bellbins+1)+k]*(1-.35*broadMud)+wideBell[j*(bellbins+1)+k]*.35*broadMud);j+=1;);
+    // Keep fundamentals below 100 Hz and avoid broad upper-mid cuts.
+    fade=max(0,min(1,(f-100)/45))*max(0,min(1,(1100-f)/200));
+    mg=exp(-.11512925465*min(quality?4.0:2.6,sumdb)*fade)-1;
+    netGain[k]+=mg;k+=1;
+   );
+   ) : (softconf=0;activeCut=0;memset(prevGain,0,N/2+1);memset(bellcut,0,5););
+   // Gradual coloration: a broad contour for broad masking, narrow bells only
+   // for persistent local peaks. Low shelf only for disproportionate bass.
+   !sharpActive && toneUse>.002 ? (
+    j=0;loop(5,
+     fc=bellfreq[j];mid=sidea=sideb=mc=ac=bc=0;
+     k=max(1,floor(fc*.60*N/srate));last=min(bellbins,ceil(fc*1.55*N/srate));
+     loop(max(0,last-k+1),
+      rr=k*srate/(N*fc);pp=specAvg[k];
+      rr>=.86 && rr<=1.16?(mid+=pp;mc+=1;):rr<.86?(sidea+=pp;ac+=1;):(sideb+=pp;bc+=1;);k+=1;);
+     localref=sqrt(max(1e-12,sidea/max(1,ac))*max(1e-12,sideb/max(1,bc)));
+     prominence=4.342944819*log(max(1e-12,mid/max(1,mc))/max(1e-12,localref));
+     bellenv[j]+=.055*(max(-12,min(18,prominence))-bellenv[j]);
+     bellcut[j]=max(0,min(1,(bellenv[j]-3)/8));j+=1;);
+    k=1;loop(toneEnd,
+     f=k*srate/N;
+     tdb=toneUse*((quality?7.5:4.0)*toneShape[k]+(quality?10.0:5.5)*toneShelf[k]);
+     lowdb=(quality?8.0:4.2)*broadMud*wideShape[k]+(quality?2.5:1.3)*shelfMud*lowShelf[k];
+     k<=bellbins ? (
+      sumdb=0;j=0;loop(5,sumdb+=bellcut[j]*bellweights[j*(bellbins+1)+k];j+=1;);
+      lowdb+=(quality?1.8:1.0)*min(1.5,sumdb)*max(0,min(1,(f-100)/45));
+     );
+     // Restore body selectively, without undoing broad mud control around 340 Hz.
+     bodyKeep=(quality?5.0:2.6)*bodyShape[k]*(1-.75*shelfMud);
+     lowdb=max(0,lowdb-bodyKeep*.65);
+     tdb+=toneUse*(bodyKeep*.9+(quality?3.0:1.5)*focusShape[k]+(quality?3.8:1.9)*airShape[k]*edgeGuard);
+     tdb-=toneUse*min(quality?8:4.8,lowdb);
+     f>5500 ? (tdb*=max(0,min(1,(highT+77)/12)););
+     tgain=exp(.11512925465*tdb)-1;
+     netGain[k]+=tgain;k+=1;
+    );
+   );
+   // Soft speech density, then original late-tail mask. Existing phase is preserved.
+   denApply>.005 ? (
+    k=1;loop(denPeakEnd,
+     denG=exp(.11512925465*(denDb*denShape[k]+denCoreDb*denCore[k]+denEdgeDb*denEdge[k]-denPeakDb*denPeakShape[k]));
+     netGain[k]=(1+netGain[k])*denG-1;k+=1;);
+   );
+   // De-mask and open the retained spectrum AFTER density and BEFORE late-tail mask.
+   openUse>.002 ? (
+    k=1;loop(openEnd,
+     odb=openUse*((quality?5.0:2.5)*openPresShape[k]*openHighGuard+(quality?7.0:3.5)*openAirShape[k]*openHighGuard-(quality?3.5:1.8)*openMud*openMudShape[k]);
+     og=exp(.11512925465*odb);
+     netGain[k]=(1+netGain[k])*og-1;k+=1;);
+   );
+   // Adaptive focus before late-tail attenuation. Existing complex-bin phase retained.
+   fG1+fG2+fCut>.005 ? (
+    k=1;loop(fEnd,ff=k*srate/N;
+     fdb=fclip((6500-ff)/900)*max(-8,min(20,fG1*focusbell(ff,fC1,fQ1)+fG2*focusbell(ff,fC2,fQ2)+.62*fG2*v40Bell5[k]-fCut*(.72*v40Bell0[k]+.85*v40Bell6[k])));
+     fg=exp(.11512925465*fdb);
+     netGain[k]=(1+netGain[k])*fg-1;k+=1;);
+   );
+   // Apply tail mask to the already restored spectrum; original phase is retained.
+   rvMax>.005 ? (
+    k=1;loop(rvEnd,
+     j=rvIndex[k];rvG=exp(-.11512925465*rvTaper[k]*(rvDb[j]*(1-rvFrac[k])+rvDb[j+1]*rvFrac[k]));
+     netGain[k]=(1+netGain[k])*rvG-1;k+=1;);
+   );
+   // Shared net spectral budget: no independent boost stacking beyond this cap.
+   // Positive corrections above 4.5 kHz are moderated; broad tonal repair protects both spectrum ends.
+   e17Cap=exp(.11512925465*(sharpActive?(quality?30:24):(quality?24:16)))-1;
+   // Accumulate actual input/output energy across independent anchors.
+   e19B0=e19B1=e19M0=e19M1=e19H0=e19H1=0;
+   e19On=!sharpActive && toneUse>.002;
+   k=1;loop(N/2-1,
+    ff=k*srate/N; e17P=2*v24Now[k];
+    
+    e17P>1e-15 ? (
+     // Net correction is real-valued and linked across channels. Balance the sum, not individual EQs.
+     e17G=netGain[k];
+     e18G=e17G;
+     e18G>0?(e18G=min(e18G,e17Cap);
+      ff>4500 && e17MinAge>.45?(e18G*=1-(sharpActive?.65:.32)*fclip((ff-4500)/2200)*(1-e17Trust[e17Index[k]]);););
+     // Reduce stacked positive mid boosts; leave weak corrections and the sharp-loss path alone.
+     !sharpActive && toneUse>.002 ? (
+      e18Db=8.685889638*log(max(.001,1+e18G));
+      e18Mid=v40Bell3[k];
+      e18Db-=min(quality?3.0:1.5,max(0,e18Db-4)*.30)*e18Mid;
+      // A lower bound on total bass attenuation, relaxed in the muddy lower mids.
+      e18Low=fclip((260-ff)/130)*fclip((ff-35)/40);
+      e18Db=max(e18Db,-(quality?2.0:1.2)*e18Low-8*(1-e18Low));
+      // Existing upper-band information only; do not synthesize missing frequencies or lift tails.
+      e18Air=v40Bell10[k]*fclip((ff-3400)/1700)*fclip((15500-ff)/3500);
+      e18Db+=toneUse*(quality?4.0:2.0)*e18Air*edgeGuard*(1-rvGate)*fclip((highT+77)/12)*(.35+.65*e17Trust[e17Index[k]]);
+      // Diminishing returns above a smooth, frequency-dependent gain knee.
+      e19Core=v40Bell2[k];
+      e19Knee=(quality?8:5)-(quality?2.5:1.5)*e19Core;
+      e19Span=(quality?5:3)-(quality?1.5:1)*e19Core;
+      e18Db>e19Knee?(e19Limited=e19Knee+e19Span*nt((e18Db-e19Knee)/e19Span);
+       e18Db+=(e19Limited-e18Db)*fclip((ff-400)/400)*fclip((5500-ff)/2200););
+      // Fundamentals retain their original energy during active tonal repair.
+      e19Body=fclip((ff-45)/35)*fclip((360-ff)/120);
+      e18Db=max(e18Db,-8+(8-(quality?1.2:.8))*e19Body*denActive*(1-rvGate));
+      e18G=exp(.11512925465*e18Db)-1;
+     );
+     e18G=min(e18G,e17Cap);
+     e19On ? (
+      e19Out=e17P*(1+e18G)^2;
+      ff>=80 && ff<350?(e19B0+=e17P;e19B1+=e19Out;);
+      ff>=750 && ff<3000?(e19M0+=e17P;e19M1+=e19Out;);
+      ff>=4500 && ff<10500?(e19H0+=e17P;e19H1+=e19Out;);
+     );
+     netGain[k]=e18G;
+    );k+=1;);
+   // Compare *gain*, not the absolute energy of vowels versus consonants.
+   // A weak/missing anchor cannot force treble gain. Reduce stacked core instead.
+   e19Target=0;
+   e19On && e19M0>1e-12 ? (
+    e19MidDb=4.342944819*log(max(1e-12,e19M1)/e19M0);
+    e19B0>e19M0*.001 ? (
+     e19BodyDb=4.342944819*log(max(1e-12,e19B1)/e19B0);
+     e19Target=max(e19Target,e19MidDb-e19BodyDb-(quality?4.0:2.8));
+    );
+    e19H0>e19M0*.0000032 ? (
+     e19HighDb=4.342944819*log(max(1e-12,e19H1)/e19H0);
+     e19Target=max(e19Target,e19MidDb-e19HighDb-(quality?4.5:3.0));
+    );
+    e19Target=min(quality?5:3,max(0,e19Target));
+   );
+   e19Trim+=(e19Target>e19Trim?e19TrimA:e19TrimR)*(e19Target-e19Trim);
+   e19On && e19Trim>.001 ? (
+    k=max(1,ceil(400*N/srate));e19End=min(N/2-1,floor(5000*N/srate));
+    loop(max(0,e19End-k+1),
+     ff=k*srate/N; e19Shape=v40Bell1[k]*fclip((ff-400)/350)*fclip((5000-ff)/1200);
+     e19P=2*v24Now[k];
+     e19P>1e-15 ? (
+      e19G=netGain[k];
+      e19G>0 ? (
+       e19G=max(0,(1+e19G)*exp(-.11512925465*e19Trim*e19Shape)-1);
+       netGain[k]=e19G;
+      );
+     );k+=1;);
+   );
+   // Bounded additional envelope shaping after v19 gain balancing; no narrow harmonic boosts.
+   v20Gate>.0001 ? (
+    k=max(1,ceil(180*N/srate));v20End=min(N/2-1,floor(4200*N/srate));
+    loop(max(0,v20End-k+1),
+     ff=k*srate/N;v20P=2*v24Now[k];
+     v20P>1e-15 ? (
+      v20G=netGain[k];
+      v20Db=8.685889638*log(max(.001,1+v20G));
+      v20Body=v40Bell7[k]*fclip((ff-180)/120)*fclip((950-ff)/250);
+      !sharpActive?(
+       v20Db+=min(max(0,-v20Db),(quality?3.2:1.6)*v20Gate*v20Body*(1-.70*broadMud));
+       v20Db+=min(max(0,(quality?1.3:.65)-v20Db),(quality?1.3:.65)*v20Gate*v20Body*(1-broadMud)^2);
+      );
+      v20Focus=fclip((ff-700)/300)*fclip((4200-ff)/900)*(v20Form1*focusbell(ff,v20C1,fQ1)+v20Form2*focusbell(ff,v20C2,fQ2));
+      v20Extra=min((quality?4.0:1.8)*v20Focus,max(0,(quality?11:6.5)-v20Db));
+      // v21: use pitch-smoothed local spectral power as a soft evidence weight.
+      // No new FFT, no narrow fixed-frequency mask; weak bins are not chased.
+      v21Extra=0;
+      v20F0>0 && v20Gate>.02 && k<=v20Hi ? (
+       v21A=max(1,k-v20Radius);v21B=min(v20Hi,k+v20Radius);
+       v21Local=(v20Prefix[v21B]-v20Prefix[v21A-1])/max(1,v21B-v21A+1);
+       v21Evidence=.28+.72*fclip((4.342944819*log(max(1e-12,v20P/max(1e-15,v21Local)))+9)/15);
+       v21Core=fclip((ff-650)/300)*fclip((3400-ff)/750)*(.65*focusbell(ff,v20C1,.9)+.95*focusbell(ff,v20C2,.85));
+       v21Need=.5+.5*fclip((-8-fR1)/20)*fclip((-6-fR2)/22);
+       v21Extra=min((quality?5.4:2.5)*v20Gate*v21Evidence*v21Core*v21Need,max(0,(quality?14:8)-v20Db-v20Extra));
+       !sharpActive ? (v21Extra+=min((quality?1.6:.7)*v20Gate*v21Evidence*v20Body*(1-.55*broadMud),max(0,(quality?3:1.5)-v20Db-v20Extra-v21Extra)););
+      );
+      v20G=min(e17Cap,exp(.11512925465*(v20Db+v20Extra+v21Extra))-1);
+      netGain[k]=v20G;
+     );k+=1;);
+   );
+   // v22: separate additional budget for body, articulation, and retained air.
+   // Multiplication of the original complex bins preserves phase; no new bins are synthesized here.
+   v22Gate>.001 && v20F0>0 ? (
+    k=max(1,ceil(85*N/srate));v22End=min(N/2-1,floor(11000*N/srate));
+    loop(max(0,v22End-k+1),
+     ff=k*srate/N;v22P=2*v24Now[k];
+     v22P>1e-15 ? (
+      v22G=netGain[k];
+      v22Db=8.685889638*log(max(.001,1+v22G));
+      v22Cen1=.65*v22C1+.35*v20C1;v22Cen2=.65*v22C2+.35*v20C2;
+      v22H=ff/v20F0;v22Dist=abs(v22H-floor(v22H+.5));
+      v22Width=min(.48,max(.24,1.4*srate/(N*v20F0)+.012*v22H));
+      v22Harm=.45+.55*exp(-.5*(v22Dist/v22Width)^2);
+      v22Core=fclip((ff-600)/300)*fclip((3600-ff)/950)*(.65*focusbell(ff,v22Cen1,1.05)+.95*focusbell(ff,v22Cen2,.95));
+      v22Need1=fclip((fR1+44)/14)*fclip((-8-fR1)/20);v22Need2=fclip((fR2+46)/16)*fclip((-6-fR2)/22);
+      v22Need=.45+.55*max(v22Need1,v22Need2);
+      v22Extra=min((quality?5.5:2.5)*v22Gate*v22Core*v22Harm*v22Need,max(0,(quality?15:8.5)-v22Db));
+      !sharpActive ? (
+       v22Body=(.70*v40Bell4[k]+.75*v40Bell8[k])*fclip((ff-85)/65)*fclip((950-ff)/250);
+       v22Extra+=min((quality?3.2:1.5)*v22Gate*v22Body*(1-.55*broadMud),max(0,(quality?4.2:2.2)-v22Db-v22Extra));
+       v22Air=v40Bell9[k]*fclip((ff-3600)/1400)*fclip((11000-ff)/2500);
+       v22Extra+=min((quality?2.4:1.0)*v22Gate*v22Air*edgeGuard*e17Trust[e17Index[k]]*fclip((highT+77)/12),max(0,(quality?18:10)-v22Db-v22Extra));
+      );
+      v22G=min(e17Cap,exp(.11512925465*(v22Db+v22Extra))-1);
+      netGain[k]=v22G;
+     );k+=1;);
+   );
+   // v23: calculate the realized band gains AFTER articulation and all spectral stages.
+   // No new bins or phase changes. Missing air is not treated as recoverable evidence.
+   v23B0=v23B1=v23M0=v23M1=v23H0=v23H1=0;
+   k=max(1,ceil(80*N/srate));v23End=min(N/2-1,floor(12000*N/srate));
+   loop(max(0,v23End-k+1),ff=k*srate/N;
+    v23P=2*v24Now[k];
+    v23O=v23P*(1+netGain[k])^2;
+    ff<350?(v23B0+=v23P;v23B1+=v23O;);
+    ff>=750 && ff<3000?(v23M0+=v23P;v23M1+=v23O;);
+    ff>=4500 && ff<12000?(v23H0+=v23P;v23H1+=v23O;);k+=1;);
+   v23BT=v23HT=v23MT=0;
+   v23Safe=denActive*(1-rvGate)^2*max(v22Gate,.65*toneUse*denVoice);
+   !sharpActive && v23M0>1e-12 ? (
+    v23MD=4.342944819*log(max(1e-12,v23M1)/v23M0);
+    v23B0>max(1e-12,v23M0*.001) ? (
+     v23BD=4.342944819*log(max(1e-12,v23B1)/v23B0);
+     v23BT=v23Safe*(1-.55*shelfMud)*min(quality?2.5:1.3,(quality?1.0:.50)+max(0,v23MD-v23BD-(quality?2.5:1.8))*.45);
+     v23MT=v23Safe*min(quality?.4:.2,max(0,v23MD-v23BD-8)*.10);
+    );
+    v23H0>max(1e-12,v23M0*.0000032) ? (
+     v23HD=4.342944819*log(max(1e-12,v23H1)/v23H0);
+     v23HT=v23Safe*edgeGuard*fclip((highT+77)/12)*min(quality?5.0:2.2,(quality?3.2:1.3)+max(0,v23MD-v23HD-3)*.55);
+    );
+   );
+   v23B+=(v23BT>v23B?v23A:v23R)*(v23BT-v23B);
+   v23H+=(v23HT>v23H?v23A:v23R)*(v23HT-v23H);
+   v23M+=(v23MT>v23M?v23A:v23R)*(v23MT-v23M);
+   !sharpActive && v23Safe>.001 && v23B+v23H+v23M>.001 ? (
+    k=max(1,ceil(60*N/srate));v23End=min(N/2-1,floor(14000*N/srate));
+    loop(max(0,v23End-k+1),
+     v23P=2*v24Now[k];
+     v23P>1e-15 ? (
+      v23G=netGain[k];
+      v23Db=8.685889638*log(max(.001,1+v23G));
+      v23Lift=v23B*v23BodyShape[k]+v23H*v23AirShape[k]*(.50+.50*e17Trust[e17Index[k]]);
+      v23Db+=min(v23Lift,max(0,(quality?24:16)-v23Db));
+      v23Db-=min(max(0,v23Db),v23M*v23CoreShape[k]);
+      v23G=exp(.11512925465*v23Db)-1;
+      netGain[k]=v23G;
+     );k+=1;);
+   );
+   // v33: replace fine-bin contrast and all synthesized residuals with a single
+   // real, linked, frequency-smoothed and time-smoothed gain on the dry bins.
+   // v34: broadband evidence from unmodified dry FFT. This is NOT a codec detector.
+   // No moving notch, synthesis, or attenuation of the original signal.
+   v34Core=0;v34High=0;k=max(1,ceil(350*N/srate));
+   loop(max(0,min(N/2,ceil(3000*N/srate))-k),v34Core+=v24Now[k];k+=1;);
+   k=max(1,ceil(4500*N/srate));
+   loop(max(0,min(N/2,ceil(10000*N/srate))-k),v34High+=v24Now[k];k+=1;);
+   v34Ratio=4.342944819*log((v34High+1e-18)/(v34Core+1e-18));
+   v34Goal=fclip((v34Ratio+48)/22);
+   v34Trust+=v34A*(v34Goal-v34Trust);
+   // Confidence comes from dry pitch, not the restored spectrum. Low-resolution F0 is excluded.
+   v35LTarget=v35HTarget=0;
+   v20F0>max(75,3.6*srate/N) && v20Periodic>.35 ? (
+    v35Pitch=v20Periodic*fclip((v25Stable-.05)/.40);
+    v35LTarget=v35Pitch*(-1.25+3.5*fclip((v35Support(3500,6500,v20F0,v34Core)-.22)/.40));
+    v35HTarget=v35Pitch*(-1.25+3.5*fclip((v35Support(6500,10500,v20F0,v34Core)-.22)/.40));
+   );
+   v35Low+=v35A*(v35LTarget-v35Low);v35High+=v35A*(v35HTarget-v35High);
+   // Only limit restoration around a narrow peak with poor local harmonic support.
+   // No subtraction from dry spectrum, no new synthesized components.
+   memset(v36Mask,0,N/2+2);
+   v36Step=v20F0*N/srate;
+   v36Conf=fclip((v20Periodic-.45)/.40)*fclip((v25Stable-.08)/.45);
+   v36Step>=4.5 && v36Conf>.01 && v34Core>1e-15 ? (
+    k=v36Lo;loop(max(0,v36Hi-k+1),
+     v36P=v24Now[k];
+     v36P>=v24Now[k-1] && v36P>v24Now[k+1] && v36P>v34Core*1e-8 ? (
+      v36Floor=max(1e-18,v34Core*1e-9);
+      v36Side=.5*(v24Now[k-3]+v24Now[k+3]);
+      v36Prom=fclip((v36P/(v36Side+v36Floor)-4)/12);
+      v36Neighbor=max(v36Peak(k-v36Step),v36Peak(k+v36Step));
+      v36Neighbor=max(v36Neighbor,.7*max(v36Peak(k-2*v36Step),v36Peak(k+2*v36Step)));
+      v36Isolated=fclip((.22-v36Neighbor/(v36P+v36Floor))/.18);
+      v36Score=v36Conf*v36Prom*v36Isolated;
+      v36Mask[k]=max(v36Mask[k],v36Score);
+      v36Mask[k-1]=max(v36Mask[k-1],.8*v36Score);v36Mask[k+1]=max(v36Mask[k+1],.8*v36Score);
+      v36Mask[k-2]=max(v36Mask[k-2],.35*v36Score);v36Mask[k+2]=max(v36Mask[k+2],.35*v36Score);
+     );k+=1;);
+   );
+   // Track narrow isolated peaks moving in a consistent direction for >=3 hops.
+   // Reject regular neighboring partials and motion explained by reliable dry F0.
+   memset(v37New,0,4*v37Len);
+   v37Step=v20F0*N/srate;v37PitchOK=v37Step>=3.5 && v20Periodic>.35;
+   v37Floor=max(1e-18,v34Core*1e-9);
+   v34Core>1e-15 ? (
+    k=v37Lo;loop(max(0,v37Hi-k+1),
+     v37P=v24Now[k];
+     v37P>=v24Now[k-1] && v37P>v24Now[k+1] && v37P>v34Core*1e-7 ? (
+      v37Side=.5*(v24Now[k-4]+v24Now[k+4]);v37Prom=fclip((v37P/(v37Side+v37Floor)-4)/10);
+      v37Iso=1;
+      v37PitchOK?(v37Nb=max(v36Peak(k-v37Step),v36Peak(k+v37Step));v37Iso=fclip((.35-v37Nb/(v37P+v37Floor))/.25););
+      v37Score=v37Prom*v37Iso;
+      v37Score>.35 ? (
+       v37New[k]=v37P;v37Best=1;v37Dir=0;v37Merit=0;
+       v37D=-6;loop(13,
+        q=k-v37D;
+        v37D!=0 && v37Old[q]>0 && v37P>=.16*v37Old[q] && v37P<=6.25*v37Old[q] ? (
+         v37MotionOK=1;
+         v37PitchOK && v37PrevPitch>0 && v25Stable>.20 ? (
+          v37Pred=k*(v20F0-v37PrevPitch)/max(1,v37PrevPitch);
+          abs(v37D-v37Pred)<1.25 ? v37MotionOK=0;
+         );
+         v37MotionOK && (v37Age[q]<=1 || (v37D*v37Vel[q]>0 && abs(v37D-v37Vel[q])<=2)) ? (
+          v37M=v37Age[q]-.15*abs(log(v37P/v37Old[q]));
+          v37M>v37Merit?(v37Merit=v37M;v37Best=min(8,v37Age[q]+1);v37Dir=v37D;);
+         );
+        );v37D+=1;
+       );
+       v37NA[k]=v37Best;v37NV[k]=v37Dir;
+       v37Best>=3 ? (
+        v37Strength=v37Score*fclip((v37Best-2)/3);
+        v37D=-3;loop(7,q=k+v37D;v37Weight=1-abs(v37D)*.23;v37Mask[q]=max(v37Mask[q],v37Strength*v37Weight);v37D+=1;);
+       );
+      );
+     );k+=1;
+    );
+   );
+   memcpy(v37Old,v37New,3*v37Len);v37PrevPitch=v37PitchOK?v20F0:0;
+   // Dry-only broad spectral modulation, separate from narrow ridge detector.
+   v38Total=0;v38J=0;
+   loop(7,
+    v38Start=3500+1000*v38J;v38Stop=v38Start+1000;
+    k=max(1,ceil(v38Start*N/srate));v38P=0;
+    loop(max(0,min(N/2,ceil(v38Stop*N/srate))-k),v38P+=v24Now[k];k+=1;);
+    v38E[v38J]=v38P;v38Total+=v38P;v38J+=1;
+   );
+   v38J=0;loop(7,
+    v38P=v38E[v38J];v38Level=4.342944819*log((v38P+max(1e-18,v38Total*1e-7))/(v38Total+max(1e-18,v38Total*1e-7)));
+    v38Ready==0?(v38Base[v38J]=v38Prev[v38J]=v38Level;);
+    v38Dev=v38Level-v38Base[v38J];v38Flux=v38Level-v38Prev[v38J];
+    v38Support=0;
+    v37PitchOK && v25Stable>.10 ? (v38Support=v35Support(3500+1000*v38J,4500+1000*v38J,v20F0,v34Core););
+    v38Evidence=fclip((v38Dev-2.5)/6)*fclip((abs(v38Flux)-.6)/3.5)*fclip((v38P/(v38Total+1e-18)-.025)/.14)*(1-.85*fclip(v38Support/.55));
+    v38Evidence*=fclip((v38Total/(v34Core+1e-18)-.000015)/.00012);
+    v38Ready<4 || v34Core<=1e-15 ? v38Evidence=0;
+    v38Persist[v38J]+=(v38Evidence>v38Persist[v38J]?v38Atk:v38Rel)*(v38Evidence-v38Persist[v38J]);
+    v38Mask[v38J]=fclip((v38Persist[v38J]-.045)/.20);
+    v38Base[v38J]+=v38BaseA*(v38Level-v38Base[v38J]);v38Prev[v38J]=v38Level;v38J+=1;
+   );v38Ready=min(100,v38Ready+1);
+   k=0;v33Sum=0;v33Prefix[0]=0;
+   loop(N/2+1,
+    v33P=2*v24Now[k];
+    v33Raw=v33P>1e-18?8.685889638*log(max(.001,1+netGain[k])):0;
+    v33Raw=max(-4,min(quality?18:10,v33Raw));v33Sum+=v33Raw;v33Prefix[k+1]=v33Sum;k+=1;
+   );
+   // All risk evidence constrains one positive-gain request. A detector never cuts dry bins.
+   v39Voice=fclip((v20Periodic-.25)/.60)*(.35+.65*fclip(v25Stable/.5));
+   v39Safe=v39Voice*fclip((v34Core/(N*N)-1e-9)/1e-7);
+   k=1;loop(N/2-1,
+    v33Lo=v39Lo[k];v33Hi=v39Hi[k];
+    v33Goal=(v33Prefix[v33Hi+1]-v33Prefix[v33Lo])/(v33Hi-v33Lo+1)*v39Taper[k];
+    v34Blend=v39Blend[k];v34Air=v39Air[k];v35Cross=v39Cross[k];
+    v39HT=(1-v35Cross)*v35Low+v35Cross*v35High;
+    v39AirTrust=fclip(v39HT/2.25)*v34Trust;
+    v34Cap=(quality?19.5:10)*(1-v34Blend)+v34Blend*((quality?6.5:4)+(quality?4:3)*v34Trust-1.2*v34Air);
+    v34Cap+=v34Blend*v39HT*(quality?1:.55)+(quality?1.0:.25)*v39Upper[k]*v39AirTrust;
+    v38Pos=v39Pos[k];v38Idx=floor(v38Pos);v38Frac=v38Pos-v38Idx;
+    v38Weight=((1-v38Frac)*v38Mask[v38Idx]+v38Frac*v38Mask[min(6,v38Idx+1)])*v39Edge[k];
+    v39Risk=max(v36Mask[k]*(quality?.90:.65),max(v37Mask[k]*(quality?.95:.70),v38Weight*(quality?.70:.45)));
+    v39Boost=(quality?3.4:.75)*v39Core[k]*v39Safe+(quality?1.0:.25)*v39Upper[k]*v39AirTrust;
+    v33Goal+=min(max(0,v33Goal)*.48,v39Boost);
+    v33Goal=min(v33Goal,v34Cap);
+    v33Goal-=max(0,v33Goal)*v39Risk;
+    v33State[k]+=v33A*(v33Goal-v33State[k]);
+    v33G=exp(.11512925465*v33State[k])-1;
+    netGain[k]=v33G;k+=1;
+   );
+   // Symmetric real gain on the packed spectrum; inverse real/imag are independent L/R.
+   workL[0]=workL[1]=workL[N]=workL[N+1]=0;
+   k=1;loop(N/2-1,q=N-k;v=netGain[k];workL[2*k]*=v;workL[2*k+1]*=v;workL[2*q]*=v;workL[2*q+1]*=v;k+=1;);
+   fft_ipermute(workL,N);ifft(workL,N);
+   i=N-D;loop(D, ix=op+1+i-(N-D); ix>=2*N?ix-=2*N; v=v29Win[i]; olaL[ix]+=workL[2*i]*v;olaR[ix]+=workL[2*i+1]*v;i+=1;);
+  ) : (memset(v37Old,0,8*v37Len);v37PrevPitch=0;memset(v38E,0,35);v38Ready=0;v23B*=1-v23R;v23H*=1-v23R;v23M*=1-v23R;softconf=0; activeCut=0; memset(prevGain,0,N/2+1); memset(bellcut,0,5););
+ ) : (memset(v37Old,0,8*v37Len);v37PrevPitch=0;memset(v38E,0,35);v38Ready=0;v35Low*=1-v35A;v35High*=1-v35A;v25PrevF0=0;v25Stable=0;v25Meter=0;v25Tilt=0;v25TiltNeed=0;v24Ready=0;v24Meter=0;v23B*=1-v23R;v23H*=1-v23R;v23M*=1-v23R;v22Gate*=1-v22R;v20Gate*=1-v20SR;v20F0=0;v20Periodic=0;e19Trim*=1-e19TrimR;e17Mass1*=evFall;e17Mass2*=evFall;evMass*=evFall;evReady+=evReadyA*(fclip((evMass-.06)/.18)-evReady);evWeight=0;fDamage=0;fG1*=1-fR;fG2*=1-fR;fCut*=1-fR;openConf*=1-openDown;denPeak*=denDecay;denPrev=0;denDb*=1-denRel;denCoreDb*=1-denCoreA;denEdgeDb*=1-denEdgeA;denPeakDb*=1-denPkR;rvPrev=0;rvMax=0;j=0;loop(6,rvHist[rvPos*6+j]=0;rvLate[j]*=rvDecay;rvDb[j]*=1-rvRelease;j+=1;);rvPos=(rvPos+1)%32;meter*=.98; toneConf*=1-toneDown; toneUse=0; softconf*=1-confDown; softconf<.0001?(activeCut=0;memset(prevGain,0,N/2+1);memset(bellcut,0,5);););
+);
+
+// ENVELOPE LOCK: measure original and fully restored signals on the same clock.
+// Linked phase-preserving restoration; no synthetic partials.
+v31PE=.5*(dryL*dryL+dryR*dryR);v31QE=.5*(spl0*spl0+spl1*spl1);
+v31P+=v31PE-v31EP[v31I];v31Q+=v31QE-v31EQ[v31I];
+v31EP[v31I]=v31PE;v31EQ[v31I]=v31QE;v31I+=1;v31I>=v31W?v31I=0;
+v31G=max(-v31Limit,min(v31Limit,.5*log((max(0,v31P)+v31Floor)/(max(0,v31Q)+v31Floor))));
+v31GS+=v31G-v31GR[v31J];v31GR[v31J]=v31G;v31J+=1;v31J>=v31S?v31J=0;
+v31OldDL=v31DL[v31K];v31OldDR=v31DR[v31K];v31OldYL=v31YL[v31K];v31OldYR=v31YR[v31K];
+v31DL[v31K]=dryL;v31DR[v31K]=dryR;v31YL[v31K]=spl0;v31YR[v31K]=spl1;
+v31K+=1;v31K>=v31Delay?v31K=0;
+v31Gain=exp(v31GS/v31S);
+// Protect headroom with a common residual-only constraint; never clip the dry path.
+v31AL=v31OldYL*v31Gain-v31OldDL;v31AR=v31OldYR*v31Gain-v31OldDR;
+v31Ceil=max(.98,max(abs(v31OldDL),abs(v31OldDR)));v31Head=1;
+v31AL>0?(v31Head=min(v31Head,max(0,v31Ceil-v31OldDL)/v31AL);):v31AL<0?(v31Head=min(v31Head,max(0,v31Ceil+v31OldDL)/(-v31AL)););
+v31AR>0?(v31Head=min(v31Head,max(0,v31Ceil-v31OldDR)/v31AR);):v31AR<0?(v31Head=min(v31Head,max(0,v31Ceil+v31OldDR)/(-v31AR)););
+// Breath protection acts on the FINAL residual, not the original signal.
+// Analyze only the dry path: avoid feedback from restored/synthetic harmonics.
+v32HPL+=v32HA*(dryL-v32HPL);v32HPR+=v32HA*(dryR-v32HPR);
+v32SumL+=dryL-v32HPL;v32SumR+=dryR-v32HPR;v32Cnt+=1;
+v32Cnt>=v32Step?(
+ v32BufL[v32Pos]=v32SumL/v32Step;v32BufR[v32Pos]=v32SumR/v32Step;
+ v32SumL=v32SumR=0;v32Cnt=0;v32Pos+=1;v32Pos>=v32W?v32Pos=0;
+ v32Hop+=1;v32Hop>=v32H?(
+  v32Hop=0;v32Target=0;v32EL=v32ER=0;v32I=0;
+  loop(v32W,v32EL+=v32BufL[v32I]^2;v32ER+=v32BufR[v32I]^2;v32I+=1;);
+  max(v32EL,v32ER)/v32W>1e-10 && v32Hi>v32Lo && (slider1>0 || mixamt>0)?(
+   v32Src=v32ER>v32EL?v32BufR:v32BufL;v32Mean=0;v32I=0;v32Idx=v32Pos;
+   loop(v32W,v32Tmp[v32I]=v32Src[v32Idx];v32Mean+=v32Tmp[v32I];v32I+=1;v32Idx+=1;v32Idx>=v32W?v32Idx=0;);
+   v32Mean/=v32W;v32I=0;v40BreathPrefix=580000;v40BreathPrefix[0]=0;loop(v32W,v32Tmp[v32I]-=v32Mean;v40BreathPrefix[v32I+1]=v40BreathPrefix[v32I]+v32Tmp[v32I]^2;v32I+=1;);
+   v32Lag=v32Lo-1;loop(v32Hi-v32Lo+3,
+    v32AA=v40BreathPrefix[v32W-v32Lag];v32BB=max(0,v40BreathPrefix[v32W]-v40BreathPrefix[v32Lag]);v32AB=0;v32I=0;loop(v32W-v32Lag,
+     v32AB+=v32Tmp[v32I]*v32Tmp[v32I+v32Lag];v32I+=1;);
+    v32Corr[v32Lag]=v32AB/sqrt(max(1e-20,v32AA*v32BB));v32Lag+=1;);
+   v32Best=0;v32Lag=v32Lo;loop(v32Hi-v32Lo+1,
+    v32Corr[v32Lag]>=v32Corr[v32Lag-1] && v32Corr[v32Lag]>=v32Corr[v32Lag+1]?(v32Best=max(v32Best,v32Corr[v32Lag]););v32Lag+=1;);
+   v32Target=fclip((v32Best-.60)/.30);v32Target=v32Target*v32Target*(3-2*v32Target);
+  );
+ );
+);
+v32State+=v32CA*(v32Target-v32State);v32Keep=v32Min+(1-v32Min)*v32State;
+// Linked convex blend keeps the dry path and inherits the existing headroom cap.
+spl0=v31OldDL+v31AL*v31Head*v32Keep;spl1=v31OldDR+v31AR*v31Head*v32Keep;
+
+op+=1;op>=2*N?op=0;
+@gfx 440 240
+// Optional REAPER GUI; host can also expose the two native sliders.
+gfx_set(.055,.10,.11,1);gfx_rect(0,0,gfx_w,gfx_h);
+gfx_setfont(1,"Arial",21,'b');gfx_set(.90,.96,.94,1);gfx_x=17;gfx_y=12;gfx_drawstr("BABY RESTORE");
+gfx_setfont(2,"Arial",12);gfx_set(.56,.72,.67,1);gfx_x=18;gfx_y=42;gfx_drawstr("음질이 아쉬울 때 쓰면 좋은 플러그인");
+xx=gfx_w*.5; yy=125; rr=46;
+gfx_set(.17,.27,.24,1);gfx_circle(xx,yy,rr,1);gfx_set(.43,.80,.66,1);ang=(slider1/100*270-225)*$pi/180;gfx_line(xx+cos(ang)*26,yy+sin(ang)*26,xx+cos(ang)*41,yy+sin(ang)*41,1);
+gfx_setfont(1,"Arial",15,'b');gfx_x=xx-32;gfx_y=178;gfx_drawstr("음질 복원");gfx_x=xx+48;gfx_y=115;gfx_printf("%.0f%%",slider1);
+gfx_setfont(2,"Arial",12);gfx_x=17;gfx_y=80;gfx_printf("Bandwidth %.1f kHz",detected/1000);gfx_x=17;gfx_y=97;gfx_printf("Analysis %.0f%%",max(meter,toneUse)*100);gfx_x=17;gfx_y=114;gfx_printf("Evidence %.0f%%",evReady*100);gfx_x=17;gfx_y=131;gfx_printf("Body/Air %.1f/%.1f",v23B,v23H);gfx_x=17;gfx_y=148;gfx_printf("Voice %.0f%%",v20Gate*100);gfx_x=17;gfx_y=165;gfx_printf("F0 %.0f Hz",v20F0);gfx_x=280;gfx_y=165;gfx_printf("PDC %.1f ms",1000*(D+v31Delay)/srate);
+gfx_setfont(2,"Arial",12);gfx_x=280;gfx_y=148;gfx_printf("Restore %.0f%%",v32Keep*100);
+gfx_set(.14,.24,.22,1);gfx_rect(16,202,94,27);gfx_set(.6,.9,.8,1);gfx_x=29;gfx_y=207;slider2?gfx_drawstr("HEAVY"):gfx_drawstr("LIGHT");
+pressed=mouse_cap&1; pressed && !lastpress?(mouse_x>=16 && mouse_x<=110 && mouse_y>=202 && mouse_y<=229?(slider2=1-slider2;slider_automate(slider2);):((mouse_x-xx)*(mouse_x-xx)+(mouse_y-yy)*(mouse_y-yy)<=rr*rr?(drag=1;dragY=mouse_y;dragV=slider1;);););
+pressed && drag?(slider1=max(0,min(100,dragV+(dragY-mouse_y)*.8));slider_automate(slider1););
+!pressed?drag=0;lastpress=pressed;

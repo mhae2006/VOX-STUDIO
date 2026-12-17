@@ -1,16 +1,16 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r22-builtin';
+const key = 'vox-r23-restore';
 const files = [
   './',
   './index.html',
-  './app.js?v=22',
-  './gfx.mjs?v=22',
-  './engine.mjs?v=22',
-  './render.mjs?v=22',
-  './worker.js?v=22',
-  './learn.mjs?v=22',
-  './pcm.mjs?v=22',
+  './app.js?v=23',
+  './gfx.mjs?v=23',
+  './engine.mjs?v=23',
+  './render.mjs?v=23',
+  './worker.js?v=23',
+  './learn.mjs?v=23',
+  './pcm.mjs?v=23',
   './manifest.json',
 ];
 const assets = new Set(
@@ -26,7 +26,7 @@ self.addEventListener('install', (event) => {
       const entry = await cache.match(
         new URL('./index.html', self.registration.scope).href,
       );
-      if (!entry || !(await entry.text()).includes('./app.js?v=22'))
+      if (!entry || !(await entry.text()).includes('./app.js?v=23'))
         throw Error('Incomplete deployment');
       await self.skipWaiting();
     })(),
@@ -58,6 +58,7 @@ self.addEventListener('activate', (event) => {
         'vox-r17-float',
         'vox-r18-ui',
         'vox-r19-pocket',
+        'vox-r22-builtin',
         'vox-r21-ui',
         'vox-r20-kernel',
         'vox-r19-transport',
@@ -78,7 +79,8 @@ self.addEventListener('fetch', (event) => {
     (url.pathname === scope.pathname ||
       url.pathname === scope.pathname + 'index.html');
   const builtin =
-    url.href === new URL('./plugins/BABYONE.jsfx?v=22', scope).href;
+    url.href === new URL('./plugins/BABYONE.jsfx?v=23', scope).href ||
+    url.href === new URL('./plugins/BABYRESTORE.jsfx?v=23', scope).href;
   if (!page && !builtin && !assets.has(request.url)) return;
   event.respondWith(
     (async () => {
