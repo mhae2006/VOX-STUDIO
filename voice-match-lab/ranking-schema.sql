@@ -178,3 +178,28 @@ grant execute on function public.vml_list_engine(text,int,int),public.vml_publis
 notify pgrst,'reload schema';
 
 commit;
+
+-- Retire legacy 0.8; only current 1.0 rankings can be created.
+begin;
+-- Retire the legacy 0.8 rankings; keep both current 1.0 modes.
+select pg_advisory_xact_lock(hashtextextended('vml:publish',0));
+lock table public.vml_rankings in access exclusive mode;
+revoke all on function public.vml_publish_password(text,text,int,int,int,int,text,text,text) from public,anon,authenticated;
+delete from vml_private.delete_attempts as attempts using public.vml_rankings as r where r.engine='0.8' and attempts.target='entry:'||r.id::text;
+delete from public.vml_rankings where engine='0.8';
+alter table public.vml_rankings alter column engine drop default;
+alter table public.vml_rankings drop constraint if exists vml_rankings_engine_check;
+alter table public.vml_rankings add constraint vml_rankings_engine_check check(engine in ('1.0-hybrid','1.0-acoustic'));
+create or replace function public.vml_list_engine(p_engine text,p_limit int default 30,p_offset int default 0)
+returns table(id uuid,nickname text,title text,pitch smallint,style smallint,tone smallint,art smallint,score numeric,created_at timestamptz,can_delete boolean,engine text)
+language sql stable security definer set search_path='' as $$
+ select r.id,r.nickname,r.title,r.pitch,r.style,r.tone,r.art,r.score,r.created_at,true,r.engine
+ from public.vml_rankings r where r.engine=p_engine and p_engine in ('1.0-hybrid','1.0-acoustic') order by r.score desc,r.created_at asc,r.id
+ limit greatest(1,least(50,coalesce(p_limit,30))) offset greatest(0,coalesce(p_offset,0));
+$$;
+
+revoke all on function public.vml_list_engine(text,int,int) from public,anon,authenticated;
+grant execute on function public.vml_list_engine(text,int,int) to anon,authenticated;
+notify pgrst,'reload schema';
+
+commit;
