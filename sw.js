@@ -1,14 +1,14 @@
 // The page and worker must agree on the packet protocol. Never look up
 // scripts across caches belonging to different releases or other apps.
-const key = 'vox-r23-restore';
+const key = 'vox-r24-bass';
 const files = [
   './',
   './index.html',
-  './app.js?v=23',
+  './app.js?v=24',
   './gfx.mjs?v=23',
   './engine.mjs?v=23',
-  './render.mjs?v=23',
-  './worker.js?v=23',
+  './render.mjs?v=24',
+  './worker.js?v=24',
   './learn.mjs?v=23',
   './pcm.mjs?v=23',
   './manifest.json',
@@ -26,7 +26,7 @@ self.addEventListener('install', (event) => {
       const entry = await cache.match(
         new URL('./index.html', self.registration.scope).href,
       );
-      if (!entry || !(await entry.text()).includes('./app.js?v=23'))
+      if (!entry || !(await entry.text()).includes('./app.js?v=24'))
         throw Error('Incomplete deployment');
       await self.skipWaiting();
     })(),
@@ -59,6 +59,7 @@ self.addEventListener('activate', (event) => {
         'vox-r18-ui',
         'vox-r19-pocket',
         'vox-r22-builtin',
+        'vox-r23-restore',
         'vox-r21-ui',
         'vox-r20-kernel',
         'vox-r19-transport',

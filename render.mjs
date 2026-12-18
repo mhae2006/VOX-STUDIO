@@ -14,6 +14,9 @@ export function chain(spec, rate, fast = false) {
         e.latency > rate * 10
       )
         throw Error('Invalid latency');
+      // The optional host EQ follows this effect only in processed monitoring.
+      if (f.builtin === 'baby' && !f.values?.slider6 && f.bassCut > 0)
+        applyBassCut(e, rate, f.bassCut);
       return e;
     });
 }
@@ -80,4 +83,42 @@ export function wav(l, r, rate, bits) {
       }
     }
   return a;
+}
+
+// Stereo peaking EQ, shared by the preview and WAV rendering paths.
+function applyBassCut(effect, rate, cut) {
+  if (!Number.isFinite(cut) || cut > 6) throw Error('Invalid bass cut');
+  const w = (2 * Math.PI * 135) / rate,
+    a = 10 ** (-cut / 40),
+    alpha = Math.sin(w) / (2 * 0.9);
+  const norm = 1 / (1 + alpha / a),
+    b0 = (1 + alpha * a) * norm,
+    b1 = -2 * Math.cos(w) * norm,
+    b2 = (1 - alpha * a) * norm,
+    a2 = (1 - alpha / a) * norm;
+  function channel() {
+    let z1 = 0,
+      z2 = 0;
+    return (x) => {
+      const y = b0 * x + z1;
+      z1 = b1 * (x - y) + z2;
+      z2 = b2 * x - a2 * y;
+      return y;
+    };
+  }
+  const left = channel(),
+    right = channel();
+  const sample = effect.sample.bind(effect),
+    block = effect.processBlock.bind(effect);
+  effect.sample = (l, r) => {
+    const [x, y] = sample(l, r);
+    return [left(x), right(y)];
+  };
+  effect.processBlock = (l, r, n) => {
+    block(l, r, n);
+    for (let i = 0; i < n; i++) {
+      l[i] = left(l[i]);
+      r[i] = right(r[i]);
+    }
+  };
 }

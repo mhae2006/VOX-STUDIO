@@ -39,7 +39,7 @@ function releaseWorker() {
 function renderWorker() {
   clearTimeout(idleTimer);
   const worker =
-    idleWorker ?? new Worker('./worker.js?v=23', { type: 'module' });
+    idleWorker ?? new Worker('./worker.js?v=24', { type: 'module' });
   idleWorker = null;
   return worker;
 }
@@ -974,6 +974,33 @@ function draw() {
       label.append(value, range);
       inputs.set(s.key, { range, value });
       controls.append(label);
+    }
+    if (plugin.builtin === 'baby') {
+      const label = document.createElement('label'),
+        range = document.createElement('input'),
+        value = document.createElement('output');
+      label.textContent = '저음 울림 줄이기';
+      Object.assign(range, {
+        type: 'range',
+        min: 0,
+        max: 6,
+        step: 0.5,
+        value: plugin.bassCut ?? 0,
+      });
+      const update = () => {
+        value.textContent = plugin.bassCut
+          ? '−' + plugin.bassCut + ' dB'
+          : '끔';
+      };
+      range.oninput = () => {
+        plugin.bassCut = range.valueAsNumber;
+        update();
+        render(250);
+      };
+      update();
+      label.append(value, range);
+      label.inert = !!training;
+      card.append(label);
     }
     if (inputs.size) card.append(controls);
     function sync() {
