@@ -129,3 +129,52 @@ notify pgrst, 'reload schema';
 
 commit;
 -- Set master_password privately using a salted bcrypt hash generated outside the public repository.
+
+-- Versioned hybrid/acoustic ranking upgrade. Non-destructive; old scores are retained.
+begin;
+alter table public.vml_rankings drop constraint if exists vml_rankings_engine_check;
+alter table public.vml_rankings add constraint vml_rankings_engine_check check(engine in ('0.8','1.0-hybrid','1.0-acoustic'));
+create index if not exists vml_rank_engine_order on public.vml_rankings(engine,score desc,created_at asc,id);
+create or replace function public.vml_list(p_limit int default 30,p_offset int default 0,p_mine boolean default false)
+returns table(id uuid,nickname text,title text,pitch smallint,style smallint,tone smallint,art smallint,score numeric,created_at timestamptz,can_delete boolean,engine text)
+language sql stable security definer set search_path='' as $$
+ select r.id,r.nickname,r.title,r.pitch,r.style,r.tone,r.art,r.score,r.created_at,true,r.engine
+ from public.vml_rankings r where r.engine='0.8' order by r.score desc,r.created_at asc,r.id
+ limit greatest(1,least(50,coalesce(p_limit,30))) offset greatest(0,coalesce(p_offset,0));
+$$;
+create or replace function public.vml_list_engine(p_engine text,p_limit int default 30,p_offset int default 0)
+returns table(id uuid,nickname text,title text,pitch smallint,style smallint,tone smallint,art smallint,score numeric,created_at timestamptz,can_delete boolean,engine text)
+language sql stable security definer set search_path='' as $$
+ select r.id,r.nickname,r.title,r.pitch,r.style,r.tone,r.art,r.score,r.created_at,true,r.engine
+ from public.vml_rankings r where r.engine=p_engine and p_engine in ('0.8','1.0-hybrid','1.0-acoustic') order by r.score desc,r.created_at asc,r.id
+ limit greatest(1,least(50,coalesce(p_limit,30))) offset greatest(0,coalesce(p_offset,0));
+$$;
+create or replace function public.vml_publish_v10(p_nickname text,p_title text,p_pitch int,p_style int,p_tone int,p_art int,p_reference text,p_imitation text,p_password text,p_engine text)
+returns uuid language plpgsql security definer set search_path='' as $$
+declare rid uuid; a bytea; b bytea;
+begin
+ if p_engine is null or p_engine not in ('1.0-hybrid','1.0-acoustic') then raise exception 'Invalid analysis engine'; end if;
+ if p_password is null or char_length(p_password)<6 or octet_length(p_password)>72 then raise exception 'Deletion password must be 6 characters or more, up to 72 bytes'; end if;
+ if p_reference is null or p_imitation is null or length(p_reference)>2880060 or length(p_imitation)>2880060 then raise exception 'Audio limit: 45 seconds each'; end if;
+ a:=decode(p_reference,'base64'); b:=decode(p_imitation,'base64');
+ if octet_length(a)<44 or octet_length(b)<44 or octet_length(a)>2160044 or octet_length(b)>2160044 or
+ substring(a from 1 for 4)<>convert_to('RIFF','UTF8') or substring(b from 1 for 4)<>convert_to('RIFF','UTF8') or
+ substring(a from 9 for 4)<>convert_to('WAVE','UTF8') or substring(b from 9 for 4)<>convert_to('WAVE','UTF8') then raise exception 'Invalid WAV'; end if;
+
+ perform pg_advisory_xact_lock(hashtextextended('vml:publish',0));
+ if (select count(*) from public.vml_rankings)>=2000 or
+ (select coalesce(sum(octet_length(reference_wav)::bigint+octet_length(imitation_wav)::bigint),0) from vml_private.clips)+octet_length(a)+octet_length(b)>314572800 then
+ raise exception 'Ranking storage limit reached';
+ end if;
+ insert into public.vml_rankings(owner_id,nickname,title,pitch,style,tone,art,engine)
+ values(null,btrim(p_nickname),btrim(p_title),p_pitch,p_style,p_tone,p_art,p_engine) returning id into rid;
+ insert into vml_private.clips values(rid,a,b);
+ insert into vml_private.delete_passwords values(rid,extensions.crypt(p_password,extensions.gen_salt('bf',10)));
+ return rid;
+end $$;
+
+revoke all on function public.vml_list_engine(text,int,int),public.vml_publish_v10(text,text,int,int,int,int,text,text,text,text) from public,anon,authenticated;
+grant execute on function public.vml_list_engine(text,int,int),public.vml_publish_v10(text,text,int,int,int,int,text,text,text,text) to anon,authenticated;
+notify pgrst,'reload schema';
+
+commit;
