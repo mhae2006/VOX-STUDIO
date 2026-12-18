@@ -1,13 +1,13 @@
-# VOICE MATCH LAB v0.9 — public ranking setup
+# VOICE MATCH LAB — public password-protected ranking
 
-GitHub Pages hosts the frontend only. Create a dedicated Supabase project, then:
-1. Run ranking-schema.sql in Supabase SQL Editor. Run the administrator INSERT at the bottom separately, replacing YOUR_ADMIN_EMAIL with the designated Google account. The email must remain in the private database, not this public repo.
-2. Configure Google OAuth web client in Google Cloud. Set the authorized redirect URI to the callback URL shown by Supabase Auth > Providers > Google. Put the client ID and secret in the Supabase Google provider settings only. Enable Google; disable unused sign-in providers and anonymous sign-ins. Configure consent screen / test users or publish as appropriate.
-3. In Supabase Auth URL Configuration set Site URL and allowed redirect URL to https://mhae2006.github.io/VOX-STUDIO/voice-match-lab/ (exact trailing slash).
-4. Edit ranking-config.js with the Project URL and public publishable key (or legacy anon key). Never use service_role/secret credentials. Commit to main.
-5. Verify on separate Google accounts: upload own A/B, play both as signed-out viewer, delete own, verify other-user deletion denied, verify admin batch delete. Test on iPhone Safari too. Do not use real user data until access checks pass.
+No account or OAuth configuration is required. The live Seoul Supabase project is already configured. The public client uses the project URL and publishable key in ranking-config.js.
 
-Publishing explicitly transfers the two 24 kHz mono WAV analysis clips (first 45 seconds, uncorrected) and scores to the database. Public listening is intentionally enabled; only upload material you have permission to publish. Names are nicknames, not account emails. A user may have up to 10 entries. Delete RPC removes the metadata and both audio blobs atomically via cascading foreign key. Existing downloaded copies cannot be recalled. The small beta stores audio in Postgres bytea for atomic deletion; monitor database quota and bandwidth, migrate to object storage for scale. Browser-computed scores are self-submitted, not anti-cheat verified. No production backend or Google credentials are configured by this repository.
+For a fresh project:
+1. Apply ranking-schema.sql in the SQL Editor.
+2. Privately provision the singleton vml_private.master_password row with a salted bcrypt hash. Never commit the password or its hash to this repository. Only administrators with database access can rotate it.
+3. Set ranking-config.js to the project URL and publishable key. Never use service_role/secret credentials.
+4. Test anonymous publishing, both public audio clips, wrong password rejection, individual deletion, admin-selected deletion, and admin-all deletion. The old Google-auth write RPCs are revoked in the live project's migration.
 
-Official docs: https://supabase.com/docs/guides/auth/social-sign-in/auth-google
-https://supabase.com/docs/guides/auth/redirect-urls
+A publisher chooses and confirms a per-entry deletion password (at least six characters, at most 72 UTF-8 bytes). It is never returned by the API. It is salted and hashed in the private database. The master password can delete any single, selected, or all entries. Five failed attempts per entry or admin scope in a five-minute window are permitted before temporary blocking; browser UI visibility does not authorize deletion. No password recovery is provided for personal posts. The administrator can delete entries if a password is lost.
+
+Publishing transfers two 24 kHz mono WAV analysis clips (first 45 seconds, uncorrected) and scores. Publish only material you have permission to share. Nicknames are public; email is not requested. Removal deletes the metadata and both audio blobs atomically. Existing downloaded copies cannot be recalled. The beta stores audio in Postgres bytea with a 300 MiB combined raw audio budget and 2,000 entry ceiling to reduce free-project quota pressure. Monitor database quota and bandwidth; consider Storage and spam controls if usage grows. Browser scores are self-submitted and no anti-cheat verification exists.
